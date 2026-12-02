@@ -107,6 +107,14 @@ def get_next_planned_item(db_path: Path = DATABASE_PATH) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def get_item_by_id(item_id: int, db_path: Path = DATABASE_PATH) -> sqlite3.Row | None:
+    """Fetch a single row by its primary key, or ``None`` if not found."""
+    with get_connection(db_path) as connection:
+        return connection.execute(
+            "SELECT * FROM content_plan WHERE id = ?", (item_id,)
+        ).fetchone()
+
+
 def update_item_status(
     item_id: int,
     status: str,

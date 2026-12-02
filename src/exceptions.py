@@ -18,3 +18,19 @@ class PlannerConfigurationError(PlannerError):
 
 class PlannerValidationError(PlannerError):
     """Raised when the LLM response cannot be parsed into valid scenarios."""
+
+
+class RendererError(Exception):
+    """Base exception for all rendering failures."""
+
+
+class RendererDependencyError(RendererError):
+    """Raised when a required external dependency (ffmpeg/ffprobe/font) is missing."""
+
+
+class PublisherError(Exception):
+    """Base exception for all TikTok publishing failures."""
+
+
+class PublisherAuthError(PublisherError):
+    """Raised when TikTok OAuth2 authentication/authorization fails."""

@@ -12,6 +12,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .exceptions import RendererDependencyError
+
 # --- Project root -----------------------------------------------------------
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 
@@ -73,6 +75,15 @@ ENABLE_OFFLINE_FALLBACK: bool = _env_bool("ENABLE_OFFLINE_FALLBACK", True)
 OPENROUTER_MAX_RPM: int = _env_int("OPENROUTER_MAX_RPM", 12)
 OPENROUTER_MIN_INTERVAL: float = _env_float("OPENROUTER_MIN_INTERVAL", 1.5)
 
+# --- TikTok API configuration ----------------------------------------------
+TIKTOK_AUTH_URL: str = "https://www.tiktok.com/v2/auth/authorize/"
+TIKTOK_TOKEN_URL: str = "https://open.tiktokapis.com/v2/oauth/token/"
+TIKTOK_PUBLISH_INIT_URL: str = "https://open.tiktokapis.com/v2/post/publish/video/init/"
+TIKTOK_PUBLISH_STATUS_URL: str = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
+TIKTOK_SCOPES: str = "video.publish,video.upload"
+TIKTOK_DEFAULT_PRIVACY: str = "SELF_ONLY"
+TIKTOK_REDIRECT_URI: str = os.getenv("TIKTOK_REDIRECT_URI", "https://example.com/callback")
+
 # --- Expected loop assets ---------------------------------------------------
 LOOP_FILENAMES: tuple[str, ...] = (
     "panic_sweat.mp4",
@@ -81,6 +92,18 @@ LOOP_FILENAMES: tuple[str, ...] = (
     "praying_gamer.mp4",
     "face_melt.mp4",
     "victory_2fps.mp4",
+)
+
+# --- Rendering configuration ------------------------------------------------
+VIDEO_WIDTH: int = 1080
+VIDEO_HEIGHT: int = 1920
+VIDEO_DURATION_SECONDS: float = 10.0
+OUTPUT_FPS: int = 30
+TEXT_WRAP_WIDTH: int = 26
+FONT_FILENAME_CANDIDATES: tuple[str, ...] = (
+    "NotoSans-Bold.ttf",
+    "Montserrat-ExtraBold.ttf",
+    "DejaVuSans-Bold.ttf",
 )
 
 # --- Required directories ---------------------------------------------------
@@ -103,3 +126,24 @@ def get_api_key(name: str) -> str | None:
     """Return the value of an environment variable, or ``None`` if unset/empty."""
     value: str | None = os.getenv(name)
     return value if value else None
+
+
+def resolve_font_path() -> Path:
+    """Resolve a bold font file for text overlays.
+
+    Checks ``FONTS_DIR`` for the preferred candidates in order, then falls
+    back to any ``*.ttf`` present. Raises :class:`RendererDependencyError`
+    when no usable font is found.
+    """
+    for name in FONT_FILENAME_CANDIDATES:
+        candidate: Path = FONTS_DIR / name
+        if candidate.is_file():
+            return candidate
+
+    ttf_files: list[Path] = sorted(FONTS_DIR.glob("*.ttf"))
+    if ttf_files:
+        return ttf_files[0]
+
+    raise RendererDependencyError(
+        f"No .ttf font found in {FONTS_DIR}. Add a bold Cyrillic font."
+    )

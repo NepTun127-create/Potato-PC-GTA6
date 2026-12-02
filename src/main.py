@@ -1,9 +1,146 @@
 """Main pipeline orchestrator for the Potato PC Benchmark project.
 
-This module will coordinate the full content pipeline across stages:
-planning (OpenRouter), rendering (FFmpeg), and publishing (TikTok). It will
-drive the workflow by consuming planned items from the database and advancing
-their status through the lifecycle.
+Coordinates the full content pipeline across stages:
 
-Not implemented in Stage 1.
+1. planning  — top up the ``content_plan`` queue via OpenRouter (or offline
+   fallback);
+2. rendering — turn the oldest planned scenario into a vertical MP4;
+3. publishing — upload the rendered video to TikTok and record the publish ID.
+
+The orchestrator advances each item's status through the lifecycle
+(``planned`` -> ``rendered`` -> ``published`` / ``failed``) and cleans up
+temporary rendered files unless ``keep_video`` is requested.
 """
+
+from __future__ import annotations
+
+import argparse
+import logging
+from pathlib import Path
+from typing import Any
+
+from . import config, database, planner, publisher, renderer
+from .exceptions import PublisherError, RendererError
+
+logger = logging.getLogger(__name__)
+
+
+def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, Any]:
+    """Run one full pipeline iteration (plan -> render -> publish).
+
+    Args:
+        dry_run: When ``True``, render but skip the TikTok upload and leave the
+            item status as ``'planned'``.
+        keep_video: When ``True``, retain the rendered ``.mp4`` in ``output/``
+            after a successful publish.
+
+    Returns:
+        A status dictionary describing the outcome.
+
+    Raises:
+        RendererError: If rendering fails (item is marked ``'failed'``).
+        PublisherError: If publishing fails (item is marked ``'failed'``).
+    """
+    config.ensure_directories()
+    database.init_db()
+
+    # 1. Top up the queue if fewer than 2 planned items remain.
+    if database.count_planned_items() < 2:
+        planner.ensure_content_plan()
+
+    # 2. Fetch the oldest planned scenario.
+    item = database.get_next_planned_item()
+    if item is None:
+        logger.info("No planned items in the queue.")
+        return {"status": "empty"}
+
+    item_id: int = int(item["id"])
+    scenario: dict[str, Any] = dict(item)
+
+    # 3. Render the video.
+    try:
+        video_path: Path = renderer.render_scenario(scenario)
+    except RendererError:
+        database.update_item_status(item_id, "failed")
+        raise
+
+    # 4. Dry-run: skip upload, keep status and file.
+    if dry_run:
+        logger.info("Dry-run mode: skipping upload for item %d.", item_id)
+        return {
+            "status": "dry_run",
+            "item_id": item_id,
+            "video_path": str(video_path),
+        }
+
+    # 5. Publish and record the result.
+    try:
+        caption: str = publisher.build_caption(scenario)
+        publish_id: str = publisher.publish_video(video_path, caption)
+    except PublisherError:
+        database.update_item_status(item_id, "failed")
+        raise
+
+    database.update_item_status(item_id, "published", tiktok_publish_id=publish_id)
+    logger.info("Item %d published (publish_id=%s).", item_id, publish_id)
+
+    # 6. Clean up the temporary rendered file unless requested to keep it.
+    if not keep_video:
+        try:
+            video_path.unlink(missing_ok=True)
+            logger.info("Removed temporary render %s.", video_path)
+        except OSError as exc:
+            logger.warning("Failed to remove %s: %s", video_path, exc)
+
+    return {
+        "status": "published",
+        "item_id": item_id,
+        "publish_id": publish_id,
+        "video_path": str(video_path),
+    }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="main",
+        description="Run the Potato PC Benchmark pipeline end-to-end.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Render but skip the TikTok upload (status stays 'planned').",
+    )
+    parser.add_argument(
+        "--keep-video",
+        action="store_true",
+        help="Keep the rendered .mp4 in output/ after publishing.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the pipeline as a CLI command.
+
+    Returns:
+        Process exit code (``0`` on success, ``1`` on failure).
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args: argparse.Namespace = _build_arg_parser().parse_args(argv)
+
+    try:
+        result: dict[str, Any] = run_pipeline(
+            dry_run=args.dry_run, keep_video=args.keep_video
+        )
+        logger.info("Pipeline finished: %s", result)
+        return 0
+    except (RendererError, PublisherError) as exc:
+        logger.error("Pipeline failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
