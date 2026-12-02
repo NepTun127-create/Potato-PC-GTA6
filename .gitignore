@@ -1,0 +1,27 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# --- uv / virtualenv ---
+.venv/
+venv/
+
+# --- Environment & secrets ---
+.env
+
+# --- Output artifacts ---
+output/*.mp4
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# --- Keep these tracked ---
+# database.db and all .gitkeep files are intentionally NOT ignored.
