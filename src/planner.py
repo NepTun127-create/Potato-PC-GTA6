@@ -1,9 +1,586 @@
-"""Stage 3 — Scenario planner (OpenRouter integration).
+"""Stage 3 — AI Content Planner (OpenRouter integration).
 
-This module will be responsible for generating satirical video scenarios
-via the OpenRouter API. It will produce structured ``hook_text``,
-``spec_text``, and ``loop_tag`` values that are persisted into the
-``content_plan`` table by :mod:`src.database`.
+Generates satirical Ukrainian TikTok scenarios about running GTA 6 on
+hopelessly weak laptops, validates them defensively, and persists them into
+the ``content_plan`` table via :mod:`src.database`.
 
-Not implemented in Stage 1.
+The module is intentionally resilient: it retries transient failures with
+exponential backoff, falls back to alternative free models on rate limits,
+and sanitizes loosely-formatted LLM output before it ever touches the
+database.
 """
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import re
+import time
+from typing import Any
+
+import requests
+
+from . import config
+from . import database
+from . import rate_limiter
+from .exceptions import (
+    PlannerConfigurationError,
+    PlannerError,
+    PlannerValidationError,
+)
+from .rate_limiter import (
+    ModelFailoverRouter,
+    PlannerRateLimitError,
+    RateLimitInfo,
+    RateLimitScope,
+    SlidingWindowPacer,
+    parse_rate_limit_info,
+)
+
+logger = logging.getLogger(__name__)
+
+# --- Retry / resilience constants ------------------------------------------
+REQUEST_TIMEOUT: float = 45.0
+MAX_ATTEMPTS: int = 3
+BACKOFF_BASE_SECONDS: float = 1.0
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({500, 502, 503, 504})
+
+# --- Validation limits ------------------------------------------------------
+HOOK_MAX_CHARS: int = 55
+SPEC_MAX_CHARS: int = 95
+FPS_START_MIN: int = 1
+FPS_START_MAX: int = 120
+FPS_END_MIN: float = 0.1
+FPS_END_MAX: float = 15.0
+DEFAULT_LOOP_TAG: str = "panic_sweat.mp4"
+
+# --- Placeholder API-key values that must be rejected ----------------------
+_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "",
+        "your_api_key_here",
+        "your_api_key",
+        "changeme",
+        "change_me",
+        "placeholder",
+        "xxx",
+        "sk-your-api-key",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+def ensure_content_plan(
+    min_threshold: int = 2,
+    batch_size: int = 7,
+    force: bool = False,
+) -> int:
+    """Top up the content plan queue with freshly generated scenarios.
+
+    Args:
+        min_threshold: Minimum number of ``'planned'`` rows required before
+            generation is skipped.
+        batch_size: Number of scenarios to request from OpenRouter.
+        force: If ``True``, bypass the threshold check and always generate.
+
+    Returns:
+        The number of newly inserted scenario rows (``0`` when skipped).
+
+    Raises:
+        PlannerConfigurationError: If the OpenRouter API key is missing.
+        PlannerError: If all API attempts fail.
+        PlannerValidationError: If no valid scenarios remain after validation.
+    """
+    database.init_db()
+
+    planned_count: int = database.count_planned_items()
+    if not force and planned_count >= min_threshold:
+        logger.info(
+            "Content plan queue is sufficient (%d >= %d); skipping generation.",
+            planned_count,
+            min_threshold,
+        )
+        return 0
+
+    api_key: str = _get_api_key()
+    raw_scenarios: list[Any] = _request_scenarios(batch_size, api_key)
+    scenarios: list[dict[str, Any]] = _sanitize_scenarios(raw_scenarios)
+
+    inserted: int = database.insert_scenarios(scenarios)
+    logger.info("Inserted %d new scenario(s) into content_plan.", inserted)
+    return inserted
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter API client
+# ---------------------------------------------------------------------------
+def _get_api_key() -> str:
+    """Return a validated OpenRouter API key or raise a configuration error."""
+    key: str | None = config.get_api_key("OPENROUTER_API_KEY")
+    normalized: str = (key or "").strip()
+    if normalized.lower() in _PLACEHOLDER_VALUES:
+        raise PlannerConfigurationError(
+            "OPENROUTER_API_KEY is missing or still a placeholder. "
+            "Set a real key in the root .env file."
+        )
+    return normalized
+
+
+def _build_headers(api_key: str) -> dict[str, str]:
+    """Build the HTTP headers required by the OpenRouter API."""
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/potato-pc-benchmark",
+        "X-Title": "Potato PC Benchmark",
+    }
+
+
+def _build_payload(batch_size: int, model: str) -> dict[str, Any]:
+    """Build the JSON request body for a single OpenRouter completion."""
+    return {
+        "model": model,
+        "messages": _build_messages(batch_size),
+        "temperature": 0.9,
+        "max_tokens": 4096,
+    }
+
+
+def _backoff(attempt: int) -> float:
+    """Return a jittered exponential backoff delay (seconds) for an attempt."""
+    base: float = BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+    return base * random.uniform(0.5, 1.5)
+
+
+def _extract_content_from_envelope(response: requests.Response) -> str:
+    """Extract the assistant message content from an OpenAI-style envelope.
+
+    OpenRouter returns an OpenAI-compatible body of the form
+    ``{"choices": [{"message": {"content": "..."}}]}``. Some free-tier
+    models (e.g. ``nvidia/nemotron-3-ultra-550b-a55b:free``) instead emit
+    ``content: null`` and place the actual text in ``message.reasoning``.
+    This helper unwraps the envelope and returns the first non-empty of
+    ``content`` / ``reasoning``.
+
+    Args:
+        response: A successful (HTTP 200) ``requests.Response``.
+
+    Returns:
+        The extracted text string from ``choices[0].message``.
+
+    Raises:
+        PlannerValidationError: If the body is not valid JSON, the envelope
+            is malformed, or both ``content`` and ``reasoning`` are empty.
+    """
+    try:
+        payload: Any = response.json()
+    except ValueError as exc:
+        raise PlannerValidationError(
+            f"OpenRouter returned a non-JSON body: {exc}"
+        ) from exc
+
+    try:
+        message: Any = payload["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise PlannerValidationError(
+            "OpenRouter response is missing 'choices[0].message': "
+            f"{exc}"
+        ) from exc
+
+    if not isinstance(message, dict):
+        raise PlannerValidationError(
+            "OpenRouter 'choices[0].message' is not an object."
+        )
+
+    for field in ("content", "reasoning"):
+        value: Any = message.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+
+    raise PlannerValidationError(
+        "OpenRouter response has no usable 'content' or 'reasoning' text."
+    )
+
+
+def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
+    """Request scenarios from OpenRouter with pacing and smart failover.
+
+    Args:
+        batch_size: Number of scenarios to request.
+        api_key: Validated OpenRouter API key.
+
+    Returns:
+        The raw parsed JSON list from a successful response.
+
+    Raises:
+        PlannerConfigurationError: On HTTP 401/403 (bad credentials).
+        PlannerRateLimitError: If the daily quota is exhausted or every model
+            is cooling down beyond the wait cap.
+        PlannerError: If every model/attempt is exhausted without success.
+    """
+    pacer: SlidingWindowPacer = SlidingWindowPacer(
+        max_requests_per_minute=config.OPENROUTER_MAX_RPM,
+        min_interval_seconds=config.OPENROUTER_MIN_INTERVAL,
+    )
+    router: ModelFailoverRouter = ModelFailoverRouter(config.MODEL_CANDIDATES)
+    last_error: Exception | None = None
+    tried: set[str] = set()
+
+    while True:
+        model: str = router.select_model()
+        if model in tried:
+            break
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            pacer.acquire()
+            logger.info(
+                "Requesting %d scenarios from %s (attempt %d/%d)...",
+                batch_size,
+                model,
+                attempt,
+                MAX_ATTEMPTS,
+            )
+            try:
+                response = requests.post(
+                    config.OPENROUTER_ENDPOINT,
+                    headers=_build_headers(api_key),
+                    json=_build_payload(batch_size, model),
+                    timeout=REQUEST_TIMEOUT,
+                )
+            except requests.exceptions.RequestException as exc:
+                last_error = exc
+                logger.warning(
+                    "Request to %s failed (attempt %d/%d): %s",
+                    model,
+                    attempt,
+                    MAX_ATTEMPTS,
+                    exc,
+                )
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(_backoff(attempt))
+                    continue
+                break
+
+            if response.status_code == 200:
+                logger.info("Received HTTP 200 from model %s.", model)
+                try:
+                    content: str = _extract_content_from_envelope(response)
+                    data: list[Any] = _extract_json_array(content)
+                except PlannerValidationError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Model %s returned an unusable payload: %s",
+                        model,
+                        exc,
+                    )
+                    break
+                router.mark_success(model)
+                return data
+
+            if response.status_code in (401, 403):
+                raise PlannerConfigurationError(
+                    f"OpenRouter rejected credentials (HTTP {response.status_code})."
+                )
+
+            if response.status_code == 429:
+                info: RateLimitInfo = parse_rate_limit_info(
+                    429, response.headers, response.text
+                )
+                if info.scope == RateLimitScope.DAILY_QUOTA:
+                    raise PlannerRateLimitError(
+                        retry_after=info.retry_after_seconds,
+                        scope=info.scope,
+                        message="OpenRouter daily free quota exhausted.",
+                    )
+                router.mark_rate_limited(model, info)
+                last_error = RuntimeError(f"HTTP 429: {response.text[:200]}")
+                break
+
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                last_error = RuntimeError(
+                    f"HTTP {response.status_code}: {response.text[:200]}"
+                )
+                logger.warning(
+                    "Model %s returned HTTP %d (attempt %d/%d).",
+                    model,
+                    response.status_code,
+                    attempt,
+                    MAX_ATTEMPTS,
+                )
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(_backoff(attempt))
+                    continue
+                break
+
+            last_error = RuntimeError(
+                f"HTTP {response.status_code}: {response.text[:200]}"
+            )
+            logger.error(
+                "Model %s returned unexpected HTTP %d; not retrying.",
+                model,
+                response.status_code,
+            )
+            break
+
+        # The model was either throttled (on cooldown) or exhausted its
+        # attempts. Mark it as tried and apply a soft penalty so
+        # ``select_model`` skips it on the next iteration.
+        tried.add(model)
+        router.mark_failed(model)
+
+    raise PlannerError(f"Failed to generate scenarios: {last_error}")
+
+
+# ---------------------------------------------------------------------------
+# Prompt engineering
+# ---------------------------------------------------------------------------
+def _build_messages(batch_size: int) -> list[dict[str, str]]:
+    """Build the system and user prompts for scenario generation."""
+    loop_tags: str = ", ".join(config.LOOP_FILENAMES)
+
+    system_prompt: str = (
+        "Ти — креативний сценарист сатиричних TikTok-відео. "
+        "Твоя тема: запуск GTA 6 на безнадійно слабких, офісних або "
+        "перегрітих ноутбуках. Ти генеруєш короткі, вірусні, смішні "
+        "сценарії українською мовою. Пиши природною, ідіоматичною "
+        "українською без русизмів і машинного перекладу. Відповідай "
+        "ТІЛЬКИ валідним JSON-масивом об'єктів, без markdown-розмітки, "
+        "без пояснень і без зайвих ключів."
+    )
+
+    user_prompt: str = f"""Згенеруй рівно {batch_size} різних, вірусних TikTok-сценаріїв про запуск GTA 6 на безнадійно слабкому ноутбуці.
+
+Правила виводу:
+1. Виведи ТІЛЬКИ сирий JSON-масив об'єктів. Без ```json, без пояснень, без зайвих ключів.
+2. Кожен об'єкт має містити ТІЛЬКИ ці ключі:
+   - "hook_text": ударний український хук (ціль 35–48 символів, жорсткий ліміт 55, капс або високоударний стиль).
+   - "spec_text": абсурдні характеристики ПК, лайфхаки охолодження або налаштування оптимізації українською (максимум 95 символів).
+   - "loop_tag": строго один із дозволених файлів: {loop_tags}.
+   - "fps_start": ціле число від 45 до 60.
+   - "fps_end": дробове число від 0.1 до 2.5.
+3. Семантично підбирай loop_tag під сценарій:
+   - panic_sweat.mp4 — паніка, піт, страх.
+   - freeze_stare.mp4 — зависання, застиглий погляд.
+   - laptop_fire.mp4 — ноутбук горить, перегрів.
+   - praying_gamer.mp4 — геймер молиться про FPS.
+   - face_melt.mp4 — обличчя плавиться від лагів.
+   - victory_2fps.mp4 — перемога на 2 FPS.
+
+Приклади (наслідуй гумор, формат і ліміти):
+
+[
+  {{
+    "hook_text": "GTA 6 НА ОФІСНОМУ НОУТІ ЗА 200$?!",
+    "spec_text": "Intel Celeron, 4 ГБ RAM, вентилятор як турбіна літака, графіка на мінімалках",
+    "loop_tag": "panic_sweat.mp4",
+    "fps_start": 60,
+    "fps_end": 0.4
+  }},
+  {{
+    "hook_text": "МІЙ НОУТБУК ПЕРЕТВОРИВСЯ НА ГРИЛЬ",
+    "spec_text": "Охолодження — пакет замороженого горошку, FPS падає швидше за температуру",
+    "loop_tag": "laptop_fire.mp4",
+    "fps_start": 45,
+    "fps_end": 1.2
+  }}
+]
+
+Тепер згенеруй {batch_size} нових унікальних сценаріїв."""
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Response sanitization & validation
+# ---------------------------------------------------------------------------
+def _strip_markdown_fence(text: str) -> str:
+    """Remove a surrounding markdown code fence, if present."""
+    text = text.strip()
+    if not text.startswith("```"):
+        return text
+    lines: list[str] = text.splitlines()
+    if lines and lines[0].strip().startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _parse_json_lenient(text: str) -> Any:
+    """Parse JSON, tolerating trailing commas (a common LLM mistake)."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        fixed: str = re.sub(r",\s*([\]}])", r"\1", text)
+        return json.loads(fixed)
+
+
+def _extract_json_array(text: str) -> list[Any]:
+    """Extract and parse the outermost JSON array from an LLM response.
+
+    Args:
+        text: Raw response body from the LLM.
+
+    Returns:
+        The parsed list of scenario objects.
+
+    Raises:
+        PlannerValidationError: If no JSON array is found or parsing fails.
+    """
+    text = _strip_markdown_fence(text)
+
+    start: int = text.find("[")
+    end: int = text.rfind("]")
+    if start == -1 or end == -1 or end < start:
+        raise PlannerValidationError("No JSON array found in the response.")
+
+    candidate: str = text[start : end + 1]
+    try:
+        data: Any = _parse_json_lenient(candidate)
+    except json.JSONDecodeError as exc:
+        raise PlannerValidationError(f"Response is not valid JSON: {exc}") from exc
+
+    if not isinstance(data, list):
+        raise PlannerValidationError("Expected a JSON array, got a different type.")
+    return data
+
+
+def _truncate(text: str, max_chars: int) -> str:
+    """Truncate text to ``max_chars`` at a word boundary, appending an ellipsis."""
+    if len(text) <= max_chars:
+        return text
+    limit: int = max_chars - 1
+    truncated: str = text[:limit]
+    last_space: int = truncated.rfind(" ")
+    if last_space > 0:
+        truncated = truncated[:last_space]
+    return truncated.rstrip() + "…"
+
+
+def _validate_loop_tag(loop_tag: Any) -> str:
+    """Validate a loop tag, falling back to a safe default on hallucination."""
+    if isinstance(loop_tag, str) and loop_tag.strip() in config.LOOP_FILENAMES:
+        return loop_tag.strip()
+    logger.warning(
+        "Invalid loop_tag %r; falling back to %s.",
+        loop_tag,
+        DEFAULT_LOOP_TAG,
+    )
+    return DEFAULT_LOOP_TAG
+
+
+def _coerce_fps_start(value: Any) -> int:
+    """Coerce and clamp ``fps_start`` to an integer within [1, 120]."""
+    try:
+        number: int = int(value)
+    except (TypeError, ValueError):
+        number = 60
+    return max(FPS_START_MIN, min(FPS_START_MAX, number))
+
+
+def _coerce_fps_end(value: Any) -> float:
+    """Coerce and clamp ``fps_end`` to a float within [0.1, 15.0]."""
+    try:
+        number: float = float(value)
+    except (TypeError, ValueError):
+        number = 0.4
+    return max(FPS_END_MIN, min(FPS_END_MAX, number))
+
+
+def _sanitize_scenario(item: Any) -> dict[str, Any] | None:
+    """Validate and normalize a single scenario object.
+
+    Returns:
+        A normalized scenario dict, or ``None`` if the item is unusable.
+    """
+    if not isinstance(item, dict):
+        return None
+
+    hook: Any = item.get("hook_text")
+    spec: Any = item.get("spec_text")
+    if not isinstance(hook, str) or not hook.strip():
+        return None
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+
+    return {
+        "hook_text": _truncate(hook.strip(), HOOK_MAX_CHARS),
+        "spec_text": _truncate(spec.strip(), SPEC_MAX_CHARS),
+        "loop_tag": _validate_loop_tag(item.get("loop_tag")),
+        "fps_start": _coerce_fps_start(item.get("fps_start")),
+        "fps_end": _coerce_fps_end(item.get("fps_end")),
+    }
+
+
+def _sanitize_scenarios(raw: list[Any]) -> list[dict[str, Any]]:
+    """Validate a raw list of scenario objects, dropping unusable entries.
+
+    Raises:
+        PlannerValidationError: If no valid scenarios remain.
+    """
+    scenarios: list[dict[str, Any]] = []
+    for item in raw:
+        scenario: dict[str, Any] | None = _sanitize_scenario(item)
+        if scenario is not None:
+            scenarios.append(scenario)
+    if not scenarios:
+        raise PlannerValidationError("No valid scenarios remained after validation.")
+    return scenarios
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="planner",
+        description="Generate satirical GTA 6 scenarios via OpenRouter.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass the minimum-queue threshold and always generate.",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=7,
+        help="Number of scenarios to generate (default: 7).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the planner as a CLI command.
+
+    Returns:
+        Process exit code (``0`` on success, ``1`` on failure).
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args: argparse.Namespace = _build_arg_parser().parse_args(argv)
+
+    try:
+        inserted: int = ensure_content_plan(
+            batch_size=args.count,
+            force=args.force,
+        )
+        logger.info("Planner finished. Inserted %d scenario(s).", inserted)
+        return 0
+    except PlannerError as exc:
+        logger.error("Planner failed: %s", exc)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
