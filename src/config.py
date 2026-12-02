@@ -19,6 +19,22 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 _ENV_PATH: Path = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=_ENV_PATH)
 
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer environment variable, falling back on parse errors."""
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float environment variable, falling back on parse errors."""
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
 # --- Filesystem paths -------------------------------------------------------
 ASSETS_DIR: Path = PROJECT_ROOT / "assets"
 LOOPS_DIR: Path = ASSETS_DIR / "loops"
@@ -29,7 +45,19 @@ DATABASE_PATH: Path = PROJECT_ROOT / "database.db"
 
 # --- API configuration ------------------------------------------------------
 OPENROUTER_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL: str = "google/gemma-4-31b-it:free"
+
+# Ordered candidate models for the failover router. The first entry is the
+# primary model; the rest are tried in order when the primary is throttled.
+MODEL_CANDIDATES: tuple[str, ...] = (
+    "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
+)
+DEFAULT_MODEL: str = MODEL_CANDIDATES[0]
+
+# --- Rate limiter configuration (with optional .env overrides) --------------
+OPENROUTER_MAX_RPM: int = _env_int("OPENROUTER_MAX_RPM", 12)
+OPENROUTER_MIN_INTERVAL: float = _env_float("OPENROUTER_MIN_INTERVAL", 1.5)
 
 # --- Expected loop assets ---------------------------------------------------
 LOOP_FILENAMES: tuple[str, ...] = (
