@@ -70,6 +70,111 @@ _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     }
 )
 
+# --- Dynamic free-model discovery ------------------------------------------
+_DISCOVERY_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    "embed",
+    "rerank",
+    "voice",
+    "audio",
+    "tts",
+    "whisper",
+    "toolcall",
+    "decider",
+    "span",
+    "moderation",
+    "guard",
+)
+_DISCOVERY_PRIORITY_KEYWORDS: tuple[str, ...] = (
+    "flash",
+    "lightning",
+    "ultra",
+    "gemma",
+    "llama",
+    "qwen",
+    "deepseek",
+)
+_DISCOVERY_CACHE_TTL_SECONDS: float = 300.0
+
+_discovery_cache: tuple[str, ...] | None = None
+_discovery_cache_ts: float = 0.0
+
+# --- Ukrainian quality gate -------------------------------------------------
+_RUSSIAN_LETTERS: frozenset[str] = frozenset("ыэъёЫЭЪЁ")
+
+# --- Curated offline fallback pool -----------------------------------------
+OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
+    {
+        "hook_text": "GTA 6 НА НОУТІ ЗА 150$ — ЩО МОЖЕ ПІТИ НЕ ТАК?",
+        "spec_text": "Intel Celeron, 4 ГБ RAM, вентилятор реве як турбіна, а FPS уже молиться",
+        "loop_tag": "panic_sweat.mp4",
+        "fps_start": 60,
+        "fps_end": 0.4,
+    },
+    {
+        "hook_text": "МІЙ НОУТБУК СТАВ ГРИЛЕМ ДЛЯ GTA 6",
+        "spec_text": "Охолодження — пакет замороженого горошку, корпус плавиться, але гра запустилась",
+        "loop_tag": "laptop_fire.mp4",
+        "fps_start": 45,
+        "fps_end": 1.2,
+    },
+    {
+        "hook_text": "GTA 6 ЗАВИСЛА НА ЗАСТАВЦІ — Я ТЕЖ",
+        "spec_text": "2 ГБ відеопам'яті, застиглий погляд на екран, чекаємо кадр уже п'ять хвилин",
+        "loop_tag": "freeze_stare.mp4",
+        "fps_start": 50,
+        "fps_end": 0.3,
+    },
+    {
+        "hook_text": "МОЛЮСЯ ЗА КОЖЕН FPS У GTA 6",
+        "spec_text": "Налаштування на мінімалках, роздільна здатність 320x240, і свята вода біля ноута",
+        "loop_tag": "praying_gamer.mp4",
+        "fps_start": 55,
+        "fps_end": 0.8,
+    },
+    {
+        "hook_text": "ОБЛИЧЧЯ ПЛАВИТЬСЯ ВІД ЛАГІВ GTA 6",
+        "spec_text": "Слайдшоу замість геймплею, 0.5 FPS, а обличчя вже стікає з екрана",
+        "loop_tag": "face_melt.mp4",
+        "fps_start": 48,
+        "fps_end": 0.5,
+    },
+    {
+        "hook_text": "ПЕРЕМОГА НА 2 FPS — ЦЕ ЛЕГЕНДА",
+        "spec_text": "Пройшов місію за три години, кожен кадр як картина, але я переміг",
+        "loop_tag": "victory_2fps.mp4",
+        "fps_start": 60,
+        "fps_end": 2.0,
+    },
+    {
+        "hook_text": "GTA 6 ЗАПУСТИЛАСЬ — Я СПІТНІВ",
+        "spec_text": "Офісний ноут, 4 ГБ RAM, завантаження 40 хвилин, а я вже мокрий як миша",
+        "loop_tag": "panic_sweat.mp4",
+        "fps_start": 52,
+        "fps_end": 0.6,
+    },
+    {
+        "hook_text": "НОУТБУК ГОРИТЬ, АЛЕ GTA 6 ЙДЕ",
+        "spec_text": "Температура 105 градусів, вентилятор злетів, але головне — гра працює",
+        "loop_tag": "laptop_fire.mp4",
+        "fps_start": 47,
+        "fps_end": 1.5,
+    },
+    {
+        "hook_text": "ЗАСТИГЛИЙ ПОГЛЯД НА 0.3 FPS",
+        "spec_text": "GTA 6 на вбудованій графіці, кадр змінюється раз на три секунди",
+        "loop_tag": "freeze_stare.mp4",
+        "fps_start": 50,
+        "fps_end": 0.3,
+    },
+    {
+        "hook_text": "СВЯТА ВОДА І GTA 6 НА СЛАБКОМУ ПК",
+        "spec_text": "Молитва перед запуском, свічка біля ноута, і диво — гра не впала",
+        "loop_tag": "praying_gamer.mp4",
+        "fps_start": 58,
+        "fps_end": 1.0,
+    },
+)
+
 
 # ---------------------------------------------------------------------------
 # Orchestration
@@ -226,7 +331,7 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
         max_requests_per_minute=config.OPENROUTER_MAX_RPM,
         min_interval_seconds=config.OPENROUTER_MIN_INTERVAL,
     )
-    router: ModelFailoverRouter = ModelFailoverRouter(config.MODEL_CANDIDATES)
+    router: ModelFailoverRouter = ModelFailoverRouter(_build_candidate_models(api_key))
     last_error: Exception | None = None
     tried: set[str] = set()
 

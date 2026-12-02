@@ -198,6 +198,11 @@ class SanitizationTests(unittest.TestCase):
 class ApiClientTests(unittest.TestCase):
     """Retry, fallback, and error handling for the OpenRouter client."""
 
+    def setUp(self) -> None:
+        patcher = patch("src.planner._discover_free_text_models", return_value=())
+        self.mock_discover = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("src.planner.time.sleep")
     @patch("src.planner.requests.post")
     def test_429_fails_over_to_next_model_immediately(self, mock_post, mock_sleep) -> None:
@@ -299,6 +304,183 @@ class ApiKeyTests(unittest.TestCase):
     @patch("src.planner.config.get_api_key", return_value="sk-or-v1-real-key")
     def test_valid_key_returned(self, mock_get) -> None:
         self.assertEqual(planner._get_api_key(), "sk-or-v1-real-key")
+
+
+class ModelDiscoveryTests(unittest.TestCase):
+    """Dynamic free-model discovery and candidate ordering."""
+
+    def setUp(self) -> None:
+        planner._discovery_cache = None
+        planner._discovery_cache_ts = 0.0
+
+    @patch("src.planner._discover_free_text_models", return_value=("discovered/model:free",))
+    def test_build_candidate_models_puts_openrouter_free_first(self, mock_discover) -> None:
+        candidates = planner._build_candidate_models("test-key")
+        self.assertEqual(candidates[0], "openrouter/free")
+        self.assertIn("discovered/model:free", candidates)
+        # Discovered models are merged before the static fallbacks.
+        self.assertLess(
+            candidates.index("discovered/model:free"),
+            candidates.index("google/gemma-4-26b-a4b-it:free"),
+        )
+
+    @patch("src.planner.requests.get")
+    def test_discover_free_text_models_filters(self, mock_get) -> None:
+        mock_get.return_value.raise_for_status.return_value = None
+        mock_get.return_value.json.return_value = {
+            "data": [
+                {
+                    "id": "google/gemma-4-26b-a4b-it:free",
+                    "name": "Gemma 4",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "meta-llama/llama-3.3-70b-instruct:free",
+                    "name": "Llama 3.3",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "openai/embedding-3:free",
+                    "name": "Embedding",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "some/audio-tts:free",
+                    "name": "Audio TTS",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "some/rerank:free",
+                    "name": "Rerank",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+                {
+                    "id": "paid/model:free",
+                    "name": "Paid",
+                    "pricing": {"prompt": "0.5", "completion": "0.5"},
+                },
+                {
+                    "id": "paid/model2",
+                    "name": "Not free suffix",
+                    "pricing": {"prompt": "0", "completion": "0"},
+                },
+            ]
+        }
+
+        result = planner._discover_free_text_models("test-key")
+
+        self.assertEqual(
+            result,
+            (
+                "google/gemma-4-26b-a4b-it:free",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            ),
+        )
+
+    @patch("src.planner.requests.get")
+    def test_discover_returns_empty_on_error(self, mock_get) -> None:
+        mock_get.side_effect = requests.exceptions.RequestException("boom")
+        self.assertEqual(planner._discover_free_text_models("test-key"), ())
+
+
+class UkrainianQualityGateTests(unittest.TestCase):
+    """Rejection of Russian letters and non-Cyrillic text."""
+
+    def test_rejects_russian_letter_in_hook(self) -> None:
+        item = _valid_item(hook="GTA 6 НА СЛАБКОМУ НОУТІ — это жёстко")
+        self.assertIsNone(planner._sanitize_scenario(item))
+
+    def test_rejects_russian_letter_in_spec(self) -> None:
+        item = _valid_item(spec="Intel Celeron, 4 ГБ RAM, это жёстко")
+        self.assertIsNone(planner._sanitize_scenario(item))
+
+    def test_rejects_non_cyrillic_text(self) -> None:
+        item = _valid_item(
+            hook="GTA 6 ON A POTATO PC",
+            spec="Intel Celeron 4GB RAM",
+        )
+        self.assertIsNone(planner._sanitize_scenario(item))
+
+    def test_accepts_clean_ukrainian(self) -> None:
+        self.assertIsNotNone(planner._sanitize_scenario(_valid_item()))
+
+
+class OfflineFallbackTests(unittest.TestCase):
+    """Zero-downtime fallback to the curated offline scenario bank."""
+
+    def _assert_offline_scenarios_inserted(self, mock_insert) -> None:
+        mock_insert.assert_called_once()
+        scenarios = mock_insert.call_args[0][0]
+        offline_hooks = {s["hook_text"] for s in planner.OFFLINE_FALLBACK_SCENARIOS}
+        for scenario in scenarios:
+            self.assertIn(scenario["hook_text"], offline_hooks)
+
+    @patch("src.planner.database.insert_scenarios", return_value=2)
+    @patch("src.planner.database.get_existing_hook_texts", return_value=set())
+    @patch(
+        "src.planner._request_scenarios",
+        side_effect=planner.PlannerRateLimitError(
+            retry_after=3600.0, scope=planner.RateLimitScope.DAILY_QUOTA
+        ),
+    )
+    @patch("src.planner._get_api_key", return_value="test-key")
+    @patch("src.planner.database.count_planned_items", return_value=0)
+    @patch("src.planner.database.init_db")
+    def test_falls_back_on_rate_limit_error(
+        self, mock_init, mock_count, mock_key, mock_request, mock_existing, mock_insert
+    ) -> None:
+        result = planner.ensure_content_plan(batch_size=2, force=True)
+        self.assertEqual(result, 2)
+        self._assert_offline_scenarios_inserted(mock_insert)
+
+    @patch("src.planner.database.insert_scenarios", return_value=2)
+    @patch("src.planner.database.get_existing_hook_texts", return_value=set())
+    @patch(
+        "src.planner._request_scenarios",
+        side_effect=planner.PlannerError("network down"),
+    )
+    @patch("src.planner._get_api_key", return_value="test-key")
+    @patch("src.planner.database.count_planned_items", return_value=0)
+    @patch("src.planner.database.init_db")
+    def test_falls_back_on_network_error(
+        self, mock_init, mock_count, mock_key, mock_request, mock_existing, mock_insert
+    ) -> None:
+        result = planner.ensure_content_plan(batch_size=2, force=True)
+        self.assertEqual(result, 2)
+        self._assert_offline_scenarios_inserted(mock_insert)
+
+    @patch("src.planner.database.insert_scenarios", return_value=2)
+    @patch("src.planner.database.get_existing_hook_texts", return_value=set())
+    @patch(
+        "src.planner._get_api_key",
+        side_effect=planner.PlannerConfigurationError("missing key"),
+    )
+    @patch("src.planner.database.count_planned_items", return_value=0)
+    @patch("src.planner.database.init_db")
+    def test_falls_back_on_missing_key(
+        self, mock_init, mock_count, mock_key, mock_existing, mock_insert
+    ) -> None:
+        result = planner.ensure_content_plan(batch_size=2, force=True)
+        self.assertEqual(result, 2)
+        self._assert_offline_scenarios_inserted(mock_insert)
+
+    @patch("src.planner.database.insert_scenarios")
+    @patch("src.planner.database.get_existing_hook_texts", return_value=set())
+    @patch(
+        "src.planner._request_scenarios",
+        side_effect=planner.PlannerRateLimitError(
+            retry_after=3600.0, scope=planner.RateLimitScope.DAILY_QUOTA
+        ),
+    )
+    @patch("src.planner._get_api_key", return_value="test-key")
+    @patch("src.planner.database.count_planned_items", return_value=0)
+    @patch("src.planner.database.init_db")
+    def test_still_raises_when_allow_fallback_false(
+        self, mock_init, mock_count, mock_key, mock_request, mock_existing, mock_insert
+    ) -> None:
+        with self.assertRaises(planner.PlannerError):
+            planner.ensure_content_plan(batch_size=2, force=True, allow_fallback=False)
+        mock_insert.assert_not_called()
 
 
 if __name__ == "__main__":
