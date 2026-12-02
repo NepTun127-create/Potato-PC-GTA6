@@ -183,6 +183,7 @@ def ensure_content_plan(
     min_threshold: int = 2,
     batch_size: int = 7,
     force: bool = False,
+    allow_fallback: bool = True,
 ) -> int:
     """Top up the content plan queue with freshly generated scenarios.
 
@@ -191,14 +192,20 @@ def ensure_content_plan(
             generation is skipped.
         batch_size: Number of scenarios to request from OpenRouter.
         force: If ``True``, bypass the threshold check and always generate.
+        allow_fallback: If ``True`` (and ``config.ENABLE_OFFLINE_FALLBACK``),
+            fall back to the curated offline scenario bank when OpenRouter is
+            unavailable instead of raising.
 
     Returns:
         The number of newly inserted scenario rows (``0`` when skipped).
 
     Raises:
-        PlannerConfigurationError: If the OpenRouter API key is missing.
-        PlannerError: If all API attempts fail.
-        PlannerValidationError: If no valid scenarios remain after validation.
+        PlannerConfigurationError: If the OpenRouter API key is missing and
+            offline fallback is disabled.
+        PlannerError: If all API attempts fail and offline fallback is
+            disabled.
+        PlannerValidationError: If no valid scenarios remain and offline
+            fallback is disabled.
     """
     database.init_db()
 
@@ -211,12 +218,47 @@ def ensure_content_plan(
         )
         return 0
 
-    api_key: str = _get_api_key()
-    raw_scenarios: list[Any] = _request_scenarios(batch_size, api_key)
-    scenarios: list[dict[str, Any]] = _sanitize_scenarios(raw_scenarios)
+    use_fallback: bool = config.ENABLE_OFFLINE_FALLBACK and allow_fallback
+
+    try:
+        api_key: str = _get_api_key()
+        raw_scenarios: list[Any] = _request_scenarios(batch_size, api_key)
+        scenarios: list[dict[str, Any]] = _sanitize_scenarios(raw_scenarios)
+    except PlannerError as exc:
+        if not use_fallback:
+            raise
+        logger.warning(
+            "OpenRouter unavailable (%s); falling back to curated offline "
+            "scenario bank.",
+            exc,
+        )
+        return _insert_offline_fallback(batch_size)
 
     inserted: int = database.insert_scenarios(scenarios)
     logger.info("Inserted %d new scenario(s) into content_plan.", inserted)
+    return inserted
+
+
+def _insert_offline_fallback(batch_size: int) -> int:
+    """Insert a random sample of curated offline scenarios.
+
+    Avoids duplicating any ``hook_text`` already present in the database
+    where possible, sanitizes the sample, and persists it.
+    """
+    existing: set[str] = database.get_existing_hook_texts()
+    available: list[dict[str, Any]] = [
+        scenario
+        for scenario in OFFLINE_FALLBACK_SCENARIOS
+        if scenario["hook_text"] not in existing
+    ]
+    if not available:
+        available = list(OFFLINE_FALLBACK_SCENARIOS)
+
+    sample_size: int = min(batch_size, len(available))
+    sample: list[dict[str, Any]] = random.sample(available, sample_size)
+    scenarios: list[dict[str, Any]] = _sanitize_scenarios(sample)
+    inserted: int = database.insert_scenarios(scenarios)
+    logger.info("Inserted %d offline fallback scenario(s).", inserted)
     return inserted
 
 
@@ -309,6 +351,85 @@ def _extract_content_from_envelope(response: requests.Response) -> str:
     raise PlannerValidationError(
         "OpenRouter response has no usable 'content' or 'reasoning' text."
     )
+
+
+def _discover_free_text_models(api_key: str) -> tuple[str, ...]:
+    """Discover healthy ``:free`` text-generation models from OpenRouter.
+
+    Fetches the models endpoint (10s timeout) and returns a prioritized,
+    deduplicated tuple of free text models. Any network/parse error returns
+    ``()`` so discovery never blocks execution. Results are cached for a
+    short TTL to avoid hammering the endpoint.
+    """
+    global _discovery_cache, _discovery_cache_ts
+
+    now: float = time.monotonic()
+    if (
+        _discovery_cache is not None
+        and (now - _discovery_cache_ts) < _DISCOVERY_CACHE_TTL_SECONDS
+    ):
+        return _discovery_cache
+
+    try:
+        response = requests.get(
+            config.OPENROUTER_MODELS_ENDPOINT,
+            headers=_build_headers(api_key),
+            timeout=10.0,
+        )
+        response.raise_for_status()
+        payload: Any = response.json()
+    except (requests.exceptions.RequestException, ValueError):
+        logger.warning("Free-model discovery failed; using static candidates.")
+        _discovery_cache = ()
+        _discovery_cache_ts = now
+        return ()
+
+    entries: list[Any] = payload.get("data", []) if isinstance(payload, dict) else []
+    discovered: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model_id: Any = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.endswith(":free"):
+            continue
+        pricing: Any = entry.get("pricing")
+        if not isinstance(pricing, dict):
+            continue
+        if pricing.get("prompt") != "0" or pricing.get("completion") != "0":
+            continue
+        name: str = str(entry.get("name", ""))
+        combined: str = f"{model_id} {name}".lower()
+        if any(keyword in combined for keyword in _DISCOVERY_EXCLUDE_KEYWORDS):
+            continue
+        discovered.append(model_id)
+
+    def _priority(model_id: str) -> int:
+        lowered: str = model_id.lower()
+        for index, keyword in enumerate(_DISCOVERY_PRIORITY_KEYWORDS):
+            if keyword in lowered:
+                return index
+        return len(_DISCOVERY_PRIORITY_KEYWORDS)
+
+    discovered.sort(key=_priority)
+    _discovery_cache = tuple(discovered)
+    _discovery_cache_ts = now
+    return _discovery_cache
+
+
+def _build_candidate_models(api_key: str) -> tuple[str, ...]:
+    """Build the ordered candidate model list for the failover router.
+
+    ``openrouter/free`` is always first (native load balancer), followed by
+    dynamically discovered free text models, then the static fallbacks.
+    """
+    discovered: tuple[str, ...] = _discover_free_text_models(api_key)
+    candidates: list[str] = [config.DEFAULT_MODEL]
+    seen: set[str] = {config.DEFAULT_MODEL}
+    for model in (*discovered, *config.MODEL_CANDIDATES[1:]):
+        if model not in seen:
+            candidates.append(model)
+            seen.add(model)
+    return tuple(candidates)
 
 
 def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
