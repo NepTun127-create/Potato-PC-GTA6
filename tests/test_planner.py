@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 from src import database
 from src import planner
 
@@ -69,13 +71,14 @@ class EnsureContentPlanTests(unittest.TestCase):
         mock_count.assert_called_once()
         mock_post.assert_not_called()
 
+    @patch("src.planner._discover_free_text_models", return_value=())
     @patch("src.planner.database.insert_scenarios", return_value=3)
     @patch("src.planner.requests.post")
     @patch("src.planner.database.count_planned_items", return_value=2)
     @patch("src.planner.database.init_db")
     @patch("src.planner._get_api_key", return_value="test-key")
     def test_force_bypasses_threshold(
-        self, mock_key, mock_init, mock_count, mock_post, mock_insert
+        self, mock_key, mock_init, mock_count, mock_post, mock_insert, mock_discover
     ) -> None:
         payload = [_valid_item(), _valid_item(), _valid_item()]
         mock_post.return_value = _FakeResponse(

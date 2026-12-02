@@ -35,6 +35,14 @@ def _env_float(name: str, default: float) -> float:
     except (TypeError, ValueError):
         return default
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean environment variable, falling back on parse errors."""
+    raw: str | None = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
 # --- Filesystem paths -------------------------------------------------------
 ASSETS_DIR: Path = PROJECT_ROOT / "assets"
 LOOPS_DIR: Path = ASSETS_DIR / "loops"
@@ -45,15 +53,21 @@ DATABASE_PATH: Path = PROJECT_ROOT / "database.db"
 
 # --- API configuration ------------------------------------------------------
 OPENROUTER_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS_ENDPOINT: str = "https://openrouter.ai/api/v1/models"
 
-# Ordered candidate models for the failover router. The first entry is the
-# primary model; the rest are tried in order when the primary is throttled.
+# Ordered candidate models for the failover router. ``openrouter/free`` is
+# first so OpenRouter's native load balancer routes to an unthrottled model
+# on the very first attempt; the rest are tried in order when it is throttled.
 MODEL_CANDIDATES: tuple[str, ...] = (
+    "openrouter/free",
     "google/gemma-4-26b-a4b-it:free",
     "google/gemma-4-31b-it:free",
-    "openrouter/free",
 )
-DEFAULT_MODEL: str = MODEL_CANDIDATES[0]
+DEFAULT_MODEL: str = "openrouter/free"
+
+# When True, the planner falls back to a curated offline scenario bank if
+# OpenRouter is unavailable (rate-limited, network error, or missing key).
+ENABLE_OFFLINE_FALLBACK: bool = _env_bool("ENABLE_OFFLINE_FALLBACK", True)
 
 # --- Rate limiter configuration (with optional .env overrides) --------------
 OPENROUTER_MAX_RPM: int = _env_int("OPENROUTER_MAX_RPM", 12)
