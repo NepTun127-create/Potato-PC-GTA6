@@ -1,0 +1,302 @@
+"""Unit tests for the Stage 3 AI content planner (``src.planner``)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from src import database
+from src import planner
+
+
+class _FakeResponse:
+    """Minimal stand-in for ``requests.Response``."""
+
+    def __init__(
+        self,
+        status_code: int,
+        text: str = "",
+        json_body: object | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.text = text
+        self._json_body = json_body
+        self.headers = headers or {}
+
+    def json(self) -> object:
+        if self._json_body is not None:
+            return self._json_body
+        return json.loads(self.text)
+
+
+def _envelope(content: str) -> dict:
+    """Wrap assistant content in a realistic OpenRouter JSON envelope."""
+    return {"choices": [{"message": {"content": content}}]}
+
+
+def _valid_item(
+    hook: str = "GTA 6 НА СЛАБКОМУ НОУТІ",
+    spec: str = "Intel Celeron, 4 ГБ RAM",
+    loop: str = "panic_sweat.mp4",
+    fps_start: int = 60,
+    fps_end: float = 0.4,
+) -> dict:
+    return {
+        "hook_text": hook,
+        "spec_text": spec,
+        "loop_tag": loop,
+        "fps_start": fps_start,
+        "fps_end": fps_end,
+    }
+
+
+class EnsureContentPlanTests(unittest.TestCase):
+    """Orchestration: threshold skip and force override."""
+
+    @patch("src.planner.requests.post")
+    @patch("src.planner.database.count_planned_items", return_value=2)
+    @patch("src.planner.database.init_db")
+    def test_skips_api_when_queue_sufficient(
+        self, mock_init, mock_count, mock_post
+    ) -> None:
+        result = planner.ensure_content_plan(min_threshold=2, batch_size=7, force=False)
+        self.assertEqual(result, 0)
+        mock_init.assert_called_once()
+        mock_count.assert_called_once()
+        mock_post.assert_not_called()
+
+    @patch("src.planner.database.insert_scenarios", return_value=3)
+    @patch("src.planner.requests.post")
+    @patch("src.planner.database.count_planned_items", return_value=2)
+    @patch("src.planner.database.init_db")
+    @patch("src.planner._get_api_key", return_value="test-key")
+    def test_force_bypasses_threshold(
+        self, mock_key, mock_init, mock_count, mock_post, mock_insert
+    ) -> None:
+        payload = [_valid_item(), _valid_item(), _valid_item()]
+        mock_post.return_value = _FakeResponse(
+            200, json_body=_envelope(json.dumps(payload))
+        )
+
+        result = planner.ensure_content_plan(min_threshold=2, batch_size=3, force=True)
+
+        self.assertEqual(result, 3)
+        mock_post.assert_called_once()
+        mock_insert.assert_called_once()
+
+
+class DatabaseIntegrationTests(unittest.TestCase):
+    """Sanitized scenarios are persisted into an isolated SQLite database."""
+
+    def test_clean_json_inserts_into_temp_db(self) -> None:
+        raw = [
+            _valid_item(),
+            _valid_item(
+                hook="НОУТБУК ГОРИТЬ",
+                spec="Охолодження — пакет льоду",
+                loop="laptop_fire.mp4",
+                fps_start=45,
+                fps_end=1.2,
+            ),
+        ]
+        scenarios = planner._sanitize_scenarios(raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            database.init_db(db_path)
+            inserted = database.insert_scenarios(scenarios, db_path)
+
+            self.assertEqual(inserted, 2)
+            self.assertEqual(database.count_planned_items(db_path), 2)
+
+
+class JsonExtractionTests(unittest.TestCase):
+    """Robust parsing of loosely-formatted LLM output."""
+
+    def test_clean_json_array(self) -> None:
+        data = planner._extract_json_array(json.dumps([_valid_item()]))
+        self.assertEqual(len(data), 1)
+
+    def test_markdown_fence_json(self) -> None:
+        text = "```json\n" + json.dumps([_valid_item()]) + "\n```"
+        data = planner._extract_json_array(text)
+        self.assertEqual(len(data), 1)
+
+    def test_markdown_fence_no_language(self) -> None:
+        text = "```\n" + json.dumps([_valid_item()]) + "\n```"
+        data = planner._extract_json_array(text)
+        self.assertEqual(len(data), 1)
+
+    def test_conversational_filler_surrounding_array(self) -> None:
+        text = (
+            "Ось твої сценарії, друже:\n"
+            + json.dumps([_valid_item()])
+            + "\nСподіваюсь, сподобається!"
+        )
+        data = planner._extract_json_array(text)
+        self.assertEqual(len(data), 1)
+
+    def test_no_array_raises(self) -> None:
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._extract_json_array("Немає жодного JSON тут.")
+
+    def test_malformed_json_raises(self) -> None:
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._extract_json_array("[{not valid json]")
+
+
+class SanitizationTests(unittest.TestCase):
+    """Truncation, loop-tag fallback, and numeric coercion."""
+
+    def test_truncate_long_hook(self) -> None:
+        long_hook = "А" * 60
+        result = planner._truncate(long_hook, planner.HOOK_MAX_CHARS)
+        self.assertLessEqual(len(result), planner.HOOK_MAX_CHARS)
+        self.assertTrue(result.endswith("…"))
+
+    def test_truncate_at_word_boundary(self) -> None:
+        text = "слово " * 30
+        result = planner._truncate(text, planner.HOOK_MAX_CHARS)
+        self.assertLessEqual(len(result), planner.HOOK_MAX_CHARS)
+        self.assertTrue(result.endswith("…"))
+
+    def test_short_text_unchanged(self) -> None:
+        text = "короткий хук"
+        self.assertEqual(planner._truncate(text, planner.HOOK_MAX_CHARS), text)
+
+    def test_invalid_loop_tag_falls_back(self) -> None:
+        item = _valid_item(loop="hallucinated_file.mp4")
+        scenario = planner._sanitize_scenario(item)
+        self.assertIsNotNone(scenario)
+        self.assertEqual(scenario["loop_tag"], planner.DEFAULT_LOOP_TAG)
+
+    def test_fps_values_clamped(self) -> None:
+        item = _valid_item(fps_start=999, fps_end=99.0)
+        scenario = planner._sanitize_scenario(item)
+        self.assertIsNotNone(scenario)
+        self.assertEqual(scenario["fps_start"], planner.FPS_START_MAX)
+        self.assertEqual(scenario["fps_end"], planner.FPS_END_MAX)
+
+    def test_missing_text_fields_dropped(self) -> None:
+        raw = [{"hook_text": "", "spec_text": "x", "loop_tag": "panic_sweat.mp4"}]
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._sanitize_scenarios(raw)
+
+    def test_zero_valid_items_raises(self) -> None:
+        raw = ["not a dict", {"hook_text": "", "spec_text": ""}]
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._sanitize_scenarios(raw)
+
+
+class ApiClientTests(unittest.TestCase):
+    """Retry, fallback, and error handling for the OpenRouter client."""
+
+    @patch("src.planner.time.sleep")
+    @patch("src.planner.requests.post")
+    def test_429_fails_over_to_next_model_immediately(self, mock_post, mock_sleep) -> None:
+        mock_post.side_effect = [
+            _FakeResponse(429, "rate limited"),
+            _FakeResponse(200, json_body=_envelope(json.dumps([_valid_item()]))),
+        ]
+        data = planner._request_scenarios(1, "test-key")
+        self.assertEqual(len(data), 1)
+        # A single 429 must switch models immediately, not retry 3x.
+        self.assertEqual(mock_post.call_count, 2)
+        first_model = mock_post.call_args_list[0].kwargs["json"]["model"]
+        second_model = mock_post.call_args_list[1].kwargs["json"]["model"]
+        self.assertEqual(first_model, planner.config.MODEL_CANDIDATES[0])
+        self.assertEqual(second_model, planner.config.MODEL_CANDIDATES[1])
+
+    @patch("src.planner.time.sleep")
+    @patch("src.planner.requests.post")
+    def test_daily_quota_429_raises_rate_limit_error(self, mock_post, mock_sleep) -> None:
+        body = json.dumps({"error": {"message": "free-models-per-day limit reached"}})
+        mock_post.return_value = _FakeResponse(429, body)
+        with self.assertRaises(planner.PlannerRateLimitError):
+            planner._request_scenarios(1, "test-key")
+        # Daily quota must fail fast with no useless retries or failover.
+        self.assertEqual(mock_post.call_count, 1)
+
+    @patch("src.planner.time.sleep")
+    @patch("src.planner.requests.post")
+    def test_exhaustion_raises_planner_error(self, mock_post, mock_sleep) -> None:
+        mock_post.return_value = _FakeResponse(429, "rate limited")
+        with self.assertRaises(planner.PlannerError):
+            planner._request_scenarios(1, "test-key")
+        # One attempt per model (3 models), no 3x retry on a throttled model.
+        self.assertEqual(mock_post.call_count, 3)
+
+    @patch("src.planner.requests.post")
+    def test_malformed_json_raises_validation_error(self, mock_post) -> None:
+        response = _FakeResponse(200, "це взагалі не JSON")
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._extract_content_from_envelope(response)
+
+    @patch("src.planner.requests.post")
+    def test_missing_choices_raises_validation_error(self, mock_post) -> None:
+        response = _FakeResponse(200, json_body={"choices": []})
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._extract_content_from_envelope(response)
+
+    @patch("src.planner.requests.post")
+    def test_empty_content_raises_validation_error(self, mock_post) -> None:
+        response = _FakeResponse(200, json_body=_envelope("   "))
+        with self.assertRaises(planner.PlannerValidationError):
+            planner._extract_content_from_envelope(response)
+
+    @patch("src.planner.requests.post")
+    def test_reasoning_field_fallback(self, mock_post) -> None:
+        body = {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "reasoning": json.dumps([_valid_item()]),
+                    }
+                }
+            ]
+        }
+        response = _FakeResponse(200, json_body=body)
+        content = planner._extract_content_from_envelope(response)
+        self.assertEqual(content, json.dumps([_valid_item()]))
+
+    @patch("src.planner.time.sleep")
+    @patch("src.planner.requests.post")
+    def test_malformed_content_falls_through_to_next_model(self, mock_post, mock_sleep) -> None:
+        mock_post.return_value = _FakeResponse(200, "це взагалі не JSON")
+        with self.assertRaises(planner.PlannerError):
+            planner._request_scenarios(1, "test-key")
+        # One attempt per model (3 models), no retries on malformed content.
+        self.assertEqual(mock_post.call_count, 3)
+
+    @patch("src.planner.requests.post")
+    def test_401_raises_configuration_error(self, mock_post) -> None:
+        mock_post.return_value = _FakeResponse(401, "unauthorized")
+        with self.assertRaises(planner.PlannerConfigurationError):
+            planner._request_scenarios(1, "test-key")
+
+
+class ApiKeyTests(unittest.TestCase):
+    """API key validation."""
+
+    @patch("src.planner.config.get_api_key", return_value=None)
+    def test_missing_key_raises(self, mock_get) -> None:
+        with self.assertRaises(planner.PlannerConfigurationError):
+            planner._get_api_key()
+
+    @patch("src.planner.config.get_api_key", return_value="your_api_key_here")
+    def test_placeholder_key_raises(self, mock_get) -> None:
+        with self.assertRaises(planner.PlannerConfigurationError):
+            planner._get_api_key()
+
+    @patch("src.planner.config.get_api_key", return_value="sk-or-v1-real-key")
+    def test_valid_key_returned(self, mock_get) -> None:
+        self.assertEqual(planner._get_api_key(), "sk-or-v1-real-key")
+
+
+if __name__ == "__main__":
+    unittest.main()
