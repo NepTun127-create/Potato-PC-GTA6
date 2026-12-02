@@ -89,6 +89,15 @@ def insert_scenarios(
     return len(rows)
 
 
+def get_existing_hook_texts(db_path: Path = DATABASE_PATH) -> set[str]:
+    """Return the set of distinct ``hook_text`` values currently stored."""
+    with get_connection(db_path) as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT hook_text FROM content_plan"
+        ).fetchall()
+    return {str(row["hook_text"]) for row in rows}
+
+
 def get_next_planned_item(db_path: Path = DATABASE_PATH) -> sqlite3.Row | None:
     """Fetch the oldest row with status ``'planned'``, or ``None`` if none exist."""
     with get_connection(db_path) as connection:
