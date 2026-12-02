@@ -28,8 +28,8 @@ from .exceptions import RendererDependencyError, RendererError
 logger = logging.getLogger(__name__)
 
 # Audio asset filenames expected inside ``AUDIO_DIR``.
-FAN_NOISE_FILENAME: str = "fan_noise.mp3"
-ERROR_BEEP_FILENAME: str = "error_beep.mp3"
+FAN_NOISE_FILENAME: str = "freesound_community-computerfanloop-43923.mp3"
+ERROR_BEEP_FILENAME: str = "freesound_community-alarm-clock-90867.mp3"
 
 # Minimum acceptable output size (bytes) to guard against empty/corrupt files.
 _MIN_OUTPUT_BYTES: int = 50_000
