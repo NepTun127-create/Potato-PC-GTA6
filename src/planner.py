@@ -452,9 +452,10 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
         "Твоя тема: запуск GTA 6 на безнадійно слабких, офісних або "
         "перегрітих ноутбуках. Ти генеруєш короткі, вірусні, смішні "
         "сценарії українською мовою. Пиши природною, ідіоматичною "
-        "українською без русизмів і машинного перекладу. Відповідай "
-        "ТІЛЬКИ валідним JSON-масивом об'єктів, без markdown-розмітки, "
-        "без пояснень і без зайвих ключів."
+        "українською без русизмів і машинного перекладу. Категорично "
+        "заборонено використовувати російські слова та літери ы, э, ъ, ё. "
+        "Відповідай ТІЛЬКИ валідним JSON-масивом об'єктів, без "
+        "markdown-розмітки, без пояснень і без зайвих ключів."
     )
 
     user_prompt: str = f"""Згенеруй рівно {batch_size} різних, вірусних TikTok-сценаріїв про запуск GTA 6 на безнадійно слабкому ноутбуці.
@@ -462,7 +463,7 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
 Правила виводу:
 1. Виведи ТІЛЬКИ сирий JSON-масив об'єктів. Без ```json, без пояснень, без зайвих ключів.
 2. Кожен об'єкт має містити ТІЛЬКИ ці ключі:
-   - "hook_text": ударний український хук (ціль 35–48 символів, жорсткий ліміт 55, капс або високоударний стиль).
+   - "hook_text": ударний український хук (ціль 30–48 символів, жорсткий ліміт 55, капс або високоударний стиль).
    - "spec_text": абсурдні характеристики ПК, лайфхаки охолодження або налаштування оптимізації українською (максимум 95 символів).
    - "loop_tag": строго один із дозволених файлів: {loop_tags}.
    - "fps_start": ціле число від 45 до 60.
@@ -474,6 +475,8 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
    - praying_gamer.mp4 — геймер молиться про FPS.
    - face_melt.mp4 — обличчя плавиться від лагів.
    - victory_2fps.mp4 — перемога на 2 FPS.
+4. Пиши чистою, природною українською. Заборонено російські слова, русизми,
+   літери ы, э, ъ, ё та ламаний машинний переклад.
 
 Приклади (наслідуй гумор, формат і ліміти):
 
@@ -599,6 +602,25 @@ def _coerce_fps_end(value: Any) -> float:
     return max(FPS_END_MIN, min(FPS_END_MAX, number))
 
 
+def _has_russian_letters(text: str) -> bool:
+    """Return ``True`` if ``text`` contains Russian-specific letters."""
+    return any(ch in _RUSSIAN_LETTERS for ch in text)
+
+
+def _has_cyrillic(text: str) -> bool:
+    """Return ``True`` if ``text`` contains at least one Cyrillic character."""
+    return any("\u0400" <= ch <= "\u04FF" for ch in text)
+
+
+def _is_valid_ukrainian_text(text: str) -> bool:
+    """Return ``True`` if ``text`` is clean, idiomatic Ukrainian.
+
+    Rejects text containing Russian-specific letters (``ы``, ``э``, ``ъ``,
+    ``ё``) or lacking any Cyrillic characters.
+    """
+    return (not _has_russian_letters(text)) and _has_cyrillic(text)
+
+
 def _sanitize_scenario(item: Any) -> dict[str, Any] | None:
     """Validate and normalize a single scenario object.
 
@@ -615,9 +637,15 @@ def _sanitize_scenario(item: Any) -> dict[str, Any] | None:
     if not isinstance(spec, str) or not spec.strip():
         return None
 
+    hook = hook.strip()
+    spec = spec.strip()
+    if not _is_valid_ukrainian_text(hook) or not _is_valid_ukrainian_text(spec):
+        logger.warning("Rejected scenario with non-Ukrainian text.")
+        return None
+
     return {
-        "hook_text": _truncate(hook.strip(), HOOK_MAX_CHARS),
-        "spec_text": _truncate(spec.strip(), SPEC_MAX_CHARS),
+        "hook_text": _truncate(hook, HOOK_MAX_CHARS),
+        "spec_text": _truncate(spec, SPEC_MAX_CHARS),
         "loop_tag": _validate_loop_tag(item.get("loop_tag")),
         "fps_start": _coerce_fps_start(item.get("fps_start")),
         "fps_end": _coerce_fps_end(item.get("fps_end")),
