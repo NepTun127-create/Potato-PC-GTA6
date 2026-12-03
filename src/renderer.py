@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import argparse
 import logging
-import shutil
+import random
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -35,11 +36,17 @@ ERROR_BEEP_FILENAME: str = "freesound_community-alarm-clock-90867.mp3"
 _MIN_OUTPUT_BYTES: int = 50_000
 
 
+def _configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows (no-op elsewhere)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def _require_ffmpeg() -> None:
-    """Raise :class:`RendererDependencyError` if ffmpeg/ffprobe are missing."""
-    for tool in ("ffmpeg", "ffprobe"):
-        if shutil.which(tool) is None:
-            raise RendererDependencyError(f"{tool} is not installed or not on PATH.")
+    """Raise :class:`RendererDependencyError` if no FFmpeg binary is available."""
+    config.resolve_ffmpeg_binary()
 
 
 def _run_ffmpeg(args: list[str]) -> None:
@@ -50,6 +57,23 @@ def _run_ffmpeg(args: list[str]) -> None:
         raise RendererError(
             f"FFmpeg exited with code {result.returncode}: {result.stderr[-500:]}"
         )
+
+
+def _format_ffmpeg_filter_path(path: Path) -> str:
+    """Format a filesystem path for safe use inside FFmpeg filter options.
+
+    FFmpeg's ``drawtext`` ``fontfile=``/``textfile=`` options treat ``\\`` as
+    an escape character and ``:`` as an option delimiter, which breaks Windows
+    paths like ``C:\\Users\\...``. This helper:
+
+    * normalizes to forward slashes (``path.resolve().as_posix()``);
+    * escapes colons (``:`` -> ``\\:``);
+    * escapes single quotes (``'`` -> ``\\'``).
+
+    The result is safe to embed directly into a filter graph string.
+    """
+    normalized: str = path.resolve().as_posix()
+    return normalized.replace(":", "\\:").replace("'", "\\'")
 
 
 def _wrap_text(text: str, width: int = config.TEXT_WRAP_WIDTH) -> str:
@@ -82,9 +106,9 @@ def _build_filter_complex(
     has_audio: bool,
 ) -> str:
     """Build the deterministic FFmpeg ``-filter_complex`` graph string."""
-    font = str(font_path)
-    hook = str(hook_textfile)
-    spec = str(spec_textfile)
+    font = _format_ffmpeg_filter_path(font_path)
+    hook = _format_ffmpeg_filter_path(hook_textfile)
+    spec = _format_ffmpeg_filter_path(spec_textfile)
     fps_end_str = _format_fps(fps_end)
 
     parts: list[str] = [
@@ -147,7 +171,7 @@ def _build_ffmpeg_command(
 ) -> list[str]:
     """Assemble the full FFmpeg command line for a single render."""
     cmd: list[str] = [
-        "ffmpeg",
+        config.resolve_ffmpeg_binary(),
         "-y",
         "-stream_loop", "-1",
         "-t", str(config.VIDEO_DURATION_SECONDS),
@@ -185,7 +209,7 @@ def _generate_loop_placeholder(
             f"fontsize=60:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
         )
     _run_ffmpeg([
-        "ffmpeg", "-y",
+        config.resolve_ffmpeg_binary(), "-y",
         "-f", "lavfi", "-i", vf,
         "-t", "4",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
@@ -197,7 +221,7 @@ def _generate_loop_placeholder(
 def _generate_audio_placeholder(output_path: Path, source: str) -> None:
     """Generate a 10-second placeholder MP3 from a ``lavfi`` audio source."""
     _run_ffmpeg([
-        "ffmpeg", "-y",
+        config.resolve_ffmpeg_binary(), "-y",
         "-f", "lavfi", "-i", source,
         "-t", "10",
         "-c:a", "libmp3lame", "-q:a", "4",
@@ -222,7 +246,7 @@ def ensure_placeholder_assets(overwrite: bool = False) -> list[Path]:
 
     created: list[Path] = []
 
-    for filename in config.LOOP_FILENAMES:
+    for filename in config.discover_loop_filenames():
         target = config.LOOPS_DIR / filename
         if target.is_file() and not overwrite:
             continue
@@ -241,6 +265,24 @@ def ensure_placeholder_assets(overwrite: bool = False) -> list[Path]:
         created.append(target)
 
     return created
+
+
+def _select_error_sfx() -> Path | None:
+    """Randomly choose an error sound effect from ``AUDIO_DIR``.
+
+    Picks a non-hidden ``*.mp3`` file excluding the fan-noise loop, falling
+    back to :data:`ERROR_BEEP_FILENAME` when no other ``.mp3`` exists. Returns
+    ``None`` when no usable error SFX is present.
+    """
+    candidates: list[Path] = [
+        path
+        for path in config.AUDIO_DIR.glob("*.mp3")
+        if not path.name.startswith(".") and path.name != FAN_NOISE_FILENAME
+    ]
+    if not candidates:
+        fallback: Path = config.AUDIO_DIR / ERROR_BEEP_FILENAME
+        return fallback if fallback.is_file() else None
+    return random.choice(candidates)
 
 
 def render_scenario(
@@ -275,8 +317,8 @@ def render_scenario(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     fan_noise = config.AUDIO_DIR / FAN_NOISE_FILENAME
-    error_beep = config.AUDIO_DIR / ERROR_BEEP_FILENAME
-    has_audio = fan_noise.is_file() and error_beep.is_file()
+    error_beep = _select_error_sfx()
+    has_audio = fan_noise.is_file() and error_beep is not None
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -356,6 +398,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

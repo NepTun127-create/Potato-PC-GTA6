@@ -7,12 +7,16 @@ pipeline stages. It is intentionally free of business logic.
 
 from __future__ import annotations
 
+import logging
 import os
+import shutil
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from .exceptions import RendererDependencyError
+
+logger = logging.getLogger(__name__)
 
 # --- Project root -----------------------------------------------------------
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -85,7 +89,8 @@ TIKTOK_DEFAULT_PRIVACY: str = "SELF_ONLY"
 TIKTOK_REDIRECT_URI: str = os.getenv("TIKTOK_REDIRECT_URI", "https://example.com/callback")
 
 # --- Expected loop assets ---------------------------------------------------
-LOOP_FILENAMES: tuple[str, ...] = (
+# Fallback list used when ``assets/loops/`` contains no real ``*.mp4`` files.
+DEFAULT_LOOP_FILENAMES: tuple[str, ...] = (
     "panic_sweat.mp4",
     "freeze_stare.mp4",
     "laptop_fire.mp4",
@@ -93,6 +98,9 @@ LOOP_FILENAMES: tuple[str, ...] = (
     "face_melt.mp4",
     "victory_2fps.mp4",
 )
+
+# Backwards-compatible alias (kept so earlier stages/tests keep working).
+LOOP_FILENAMES: tuple[str, ...] = DEFAULT_LOOP_FILENAMES
 
 # --- Rendering configuration ------------------------------------------------
 VIDEO_WIDTH: int = 1080
@@ -120,6 +128,51 @@ def ensure_directories() -> None:
     """Create all required project directories if they do not exist."""
     for directory in REQUIRED_DIRS:
         directory.mkdir(parents=True, exist_ok=True)
+
+
+def discover_loop_filenames() -> tuple[str, ...]:
+    """Return the sorted list of non-hidden ``*.mp4`` files in ``LOOPS_DIR``.
+
+    Falls back to :data:`DEFAULT_LOOP_FILENAMES` when the directory contains
+    no ``.mp4`` files (e.g. before real assets are added).
+    """
+    ensure_directories()
+    discovered: list[str] = sorted(
+        path.name for path in LOOPS_DIR.glob("*.mp4") if not path.name.startswith(".")
+    )
+    return tuple(discovered) if discovered else DEFAULT_LOOP_FILENAMES
+
+
+def resolve_ffmpeg_binary() -> str:
+    """Resolve an FFmpeg executable path, preferring the system binary.
+
+    Order of resolution:
+
+    1. ``ffmpeg`` found on ``PATH`` (native install on Linux/GitHub Actions
+       or a configured Windows machine).
+    2. The bundled binary shipped by ``imageio-ffmpeg`` (zero-dependency
+       fallback for clean Windows laptops).
+
+    Raises:
+        RendererDependencyError: If neither source provides an FFmpeg binary.
+    """
+    system_ffmpeg: str | None = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+
+    try:
+        import imageio_ffmpeg
+
+        bundled: str = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled:
+            return bundled
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("imageio-ffmpeg fallback unavailable: %s", exc)
+
+    raise RendererDependencyError(
+        "FFmpeg is not installed and the bundled imageio-ffmpeg binary is "
+        "unavailable. Install FFmpeg or add imageio-ffmpeg to dependencies."
+    )
 
 
 def get_api_key(name: str) -> str | None:

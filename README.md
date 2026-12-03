@@ -1,65 +1,138 @@
-# Potato PC Benchmark 🥔💻
+# 🥔 Potato PC Benchmark — Автономний AI-блогер для TikTok
 
-Автоматизований конвеєр TikTok-контенту, який генерує сатиричні відео про
-запуск **GTA 6** на слабких ноутбуках.
+Автоматизований конвеєр, який **24/7** генерує сатиричні вертикальні відео про
+запуск **GTA 6** на безнадійно слабких ноутбуках — від ідеї до публікації в
+TikTok без жодного ручного втручання.
 
-## Огляд проєкту
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-bundled-007808?logo=ffmpeg&logoColor=white)](https://ffmpeg.org/)
+[![OpenRouter](https://img.shields.io/badge/AI-OpenRouter-8A2BE2)](https://openrouter.ai/)
+[![TikTok](https://img.shields.io/badge/TikTok-API%20v2-000000?logo=tiktok&logoColor=white)](https://developers.tiktok.com/)
+[![GitHub Actions](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/features/actions)
 
-Проєкт автоматично створює вертикальні відео для TikTok у кілька етапів:
+---
 
-1. **Планування** — генерація сатиричних сценаріїв через OpenRouter API.
-2. **Рендеринг** — збірка відео за допомогою FFmpeg (реакційні лупи, звук, текст).
-3. **Публікація** — завантаження готових відео через TikTok API.
+## ⚡ Швидкий запуск за 5 секунд
 
-## Архітектура
+### Windows
+Двічі клацніть **`demo_windows.bat`** — скрипт сам:
+1. знайде Python (або підкаже, як встановити);
+2. створить `.venv` та встановить усі залежності;
+3. прожене весь набір unit-тестів;
+4. згенерує вертикальне відео `1080x1920` у **офлайн-режимі** (без API-ключів
+   та без системного FFmpeg — використовується вбудований `imageio-ffmpeg`);
+5. автоматично відкриє готовий `.mp4` у стандартному програвачі.
+
+### Linux / macOS
+```bash
+./demo.sh
+# або напряму:
+uv run python -m src.main --dry-run
+```
+
+---
+
+## 🏗️ Архітектура системи
+
+```mermaid
+flowchart LR
+    A[OpenRouter LLM<br/>Adaptive Rate Limiter<br/>+ Offline Fallback] --> B[(SQLite Queue<br/>database.db)]
+    B --> C[FFmpeg Compositor<br/>FPS 60→0.4 · 144p Pixelation<br/>Thermal Glow · Cyrillic Banners · SFX]
+    C --> D[TikTok Content Posting API v2<br/>OAuth2]
+    D --> E[GitHub Actions<br/>24/7 Cloud]
+```
+
+ASCII-варіант:
+
+```
+OpenRouter LLM ──► SQLite Queue ──► FFmpeg Renderer ──► TikTok API v2 ──► GitHub Actions
+ (rate limiter)     (database.db)   (potato-PC FX)      (OAuth2)          (daily cron)
+```
+
+---
+
+## ✨ Ключові інженерні рішення
+
+- **Стійкість до rate-limit** — Sliding-Window Rate Limiter + миттєвий
+  failover на інші `:free` моделі при HTTP 429 (жодного зависання).
+- **Динамічне виявлення моделей** — автоматичний пошук здорових безкоштовних
+  text-generation моделей на OpenRouter.
+- **Курований офлайн-фолбек** — банк із 10 готових українських сценаріїв, що
+  гарантує роботу конвеєра навіть без інтернету та API-ключів.
+- **Детермінований FFmpeg-статтер** — `select`-базований динамічний дроп FPS
+  (60 → 0.4) без невалідних time-varying `fps`-виразів.
+- **Життєвий цикл OAuth2** — автоматичний refresh та ротація токенів TikTok.
+- **Stateless CI** — збереження стану черги `database.db` назад у репозиторій
+  через GitHub Actions.
+
+---
+
+## 📁 Структура проєкту
 
 ```
 .
-├── .github/workflows/   # CI/CD (GitHub Actions)
+├── .github/workflows/daily_post.yml   # 24/7 автопостинг (cron + manual)
 ├── assets/
-│   ├── loops/           # 6 вертикальних .mp4 лупи реакцій персонажів
-│   ├── audio/           # фонові звукові ефекти
-│   └── fonts/           # жирний кириличний .ttf шрифт
-├── output/              # тимчасові зрендерені відео
+│   ├── loops/                         # вертикальні .mp4 лупи реакцій
+│   ├── audio/                         # фонові SFX (вентилятор, будильник…)
+│   └── fonts/                         # жирний кириличний .ttf шрифт
+├── output/                            # тимчасові зрендерені відео
 ├── src/
-│   ├── config.py        # шляхи, константи, завантаження .env
-│   ├── database.py      # SQLite-шар (схема + CRUD)
-│   ├── planner.py       # Stage 3 — OpenRouter (заглушка)
-│   ├── renderer.py      # Stage 4 — FFmpeg (заглушка)
-│   ├── publisher.py     # Stage 5 — TikTok API (заглушка)
-│   └── main.py          # оркестратор конвеєра (заглушка)
-├── .env.example         # шаблон змінних середовища
-├── .env                 # локальні секрети (ігнорується Git)
-└── database.db          # SQLite-база (створюється автоматично)
+│   ├── config.py                      # шляхи, константи, FFmpeg-резолвер
+│   ├── database.py                    # SQLite-шар (схема + CRUD)
+│   ├── exceptions.py                  # спільна ієрархія помилок
+│   ├── rate_limiter.py                # sliding-window + failover-роутер
+│   ├── planner.py                     # Stage 3 — OpenRouter + офлайн-фолбек
+│   ├── renderer.py                    # Stage 4 — FFmpeg-конвеєр
+│   ├── publisher.py                   # Stage 5 — TikTok API v2 + OAuth2
+│   └── main.py                        # оркестратор конвеєра
+├── tests/                             # unit-тести (unittest)
+├── demo_windows.bat                   # one-click демо для Windows
+├── demo.sh                            # one-click демо для Linux/macOS
+├── pyproject.toml / requirements.txt  # залежності (uv + pip)
+├── .env.example                       # шаблон змінних середовища
+└── database.db                        # SQLite-черга (трекається Git)
 ```
 
-## Локальне налаштування (uv)
+---
 
-```bash
-# 1. Встановити залежності
-uv sync
+## ⚙️ Налаштування бойового автопостингу
 
-# 2. Скопіювати шаблон змінних середовища та заповнити ключі
-cp .env.example .env
-
-# 3. Ініціалізувати базу даних
-uv run python -c "from src.database import init_db; init_db()"
-```
-
-## Розподіл ролей у команді
-
-| Роль | Відповідальність |
-|------|------------------|
-| **Planner** | Генерація сценаріїв через OpenRouter (`src/planner.py`) |
-| **Renderer** | FFmpeg-конвеєр рендерингу (`src/renderer.py`) |
-| **Publisher** | Інтеграція з TikTok API (`src/publisher.py`) |
-| **Orchestrator** | Координація етапів (`src/main.py`) |
-
-## Змінні середовища
+### 1. Змінні середовища (`.env`)
 
 | Змінна | Призначення |
 |--------|-------------|
 | `OPENROUTER_API_KEY` | Ключ доступу до OpenRouter API |
 | `TIKTOK_CLIENT_KEY` | Ключ клієнта TikTok |
 | `TIKTOK_CLIENT_SECRET` | Секрет клієнта TikTok |
-| `TIKTOK_REFRESH_TOKEN` | Refresh-токен TikTok |
+| `TIKTOK_REFRESH_TOKEN` | Refresh-токен TikTok (заповнюється автоматично) |
+| `TIKTOK_REDIRECT_URI` | Callback URL для OAuth2 (за замовч. `https://example.com/callback`) |
+| `ENABLE_OFFLINE_FALLBACK` | Увімкнути офлайн-фолбек (`true`/`false`) |
+
+### 2. OAuth2-налаштування TikTok (одноразово)
+
+```bash
+# 1. Отримати URL авторизації
+uv run python -m src.publisher --auth-url
+
+# 2. Відкрити URL у браузері, авторизуватись і скопіювати callback-URL
+uv run python -m src.publisher --exchange-code "<CODE_OR_URL>"
+```
+
+### 3. Локальний запуск
+
+```bash
+uv run python -m src.main --dry-run      # прев'ю без публікації
+uv run python -m src.main                # повний цикл + публікація
+uv run python -m src.renderer --preview  # лише рендер наступного сценарію
+```
+
+### 4. GitHub Secrets для 24/7 хмари
+
+Додайте в **Settings → Secrets and variables → Actions**:
+
+`OPENROUTER_API_KEY`, `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`,
+`TIKTOK_REFRESH_TOKEN`, `TIKTOK_REDIRECT_URI`.
+
+Пайплайн запускається щодня о **15:00 UTC** (17:00 за Києвом) або вручну
+кнопкою **"Run workflow"** (з опцією `dry_run` для захисту проєкту).

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,14 @@ from . import config, database, planner, publisher, renderer
 from .exceptions import PublisherError, RendererError
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows (no-op elsewhere)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, Any]:
@@ -125,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         Process exit code (``0`` on success, ``1`` on failure).
     """
+    _configure_utf8_stdio()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

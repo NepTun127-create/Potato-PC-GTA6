@@ -204,5 +204,58 @@ class RenderScenarioValidationTests(unittest.TestCase):
                 renderer.render_scenario({"id": 1})
 
 
+class FormatFfmpegFilterPathTests(unittest.TestCase):
+    """Windows-safe FFmpeg filter path escaping."""
+
+    def test_escapes_windows_drive_letter_path(self) -> None:
+        # Simulate a Windows path by constructing a Path with a drive-like
+        # prefix; the helper normalizes to forward slashes and escapes colons.
+        with patch("pathlib.Path.resolve", return_value=Path("C:/Users/Teacher/project/assets/fonts/NotoSans-Bold.ttf")):
+            result = renderer._format_ffmpeg_filter_path(Path("C:\\Users\\Teacher\\project\\assets\\fonts\\NotoSans-Bold.ttf"))
+        self.assertEqual(result, "C\\:/Users/Teacher/project/assets/fonts/NotoSans-Bold.ttf")
+
+    def test_escapes_colons_and_quotes(self) -> None:
+        with patch("pathlib.Path.resolve", return_value=Path("/tmp/a:b'c.txt")):
+            result = renderer._format_ffmpeg_filter_path(Path("/tmp/a:b'c.txt"))
+        self.assertEqual(result, "/tmp/a\\:b\\'c.txt")
+
+    def test_unix_path_unchanged(self) -> None:
+        with patch("pathlib.Path.resolve", return_value=Path("/home/user/font.ttf")):
+            result = renderer._format_ffmpeg_filter_path(Path("/home/user/font.ttf"))
+        self.assertEqual(result, "/home/user/font.ttf")
+
+
+class SelectErrorSfxTests(unittest.TestCase):
+    """Varied comedic error SFX selection."""
+
+    def test_picks_non_fan_noise_mp3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / "alarm.mp3").write_bytes(b"x")
+            (audio / "kettle.mp3").write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio), \
+                 patch("src.renderer.random.choice", side_effect=lambda seq: seq[0]):
+                result = renderer._select_error_sfx()
+        self.assertIsNotNone(result)
+        self.assertNotEqual(result.name, renderer.FAN_NOISE_FILENAME)
+
+    def test_falls_back_to_error_beep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / renderer.ERROR_BEEP_FILENAME).write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio):
+                result = renderer._select_error_sfx()
+        self.assertEqual(result.name, renderer.ERROR_BEEP_FILENAME)
+
+    def test_returns_none_when_no_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            with patch("src.config.AUDIO_DIR", audio):
+                result = renderer._select_error_sfx()
+        self.assertIsNone(result)
+
+
 if __name__ == "__main__":
     unittest.main()

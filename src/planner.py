@@ -17,6 +17,7 @@ import json
 import logging
 import random
 import re
+import sys
 import time
 from typing import Any
 
@@ -566,7 +567,7 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
 # ---------------------------------------------------------------------------
 def _build_messages(batch_size: int) -> list[dict[str, str]]:
     """Build the system and user prompts for scenario generation."""
-    loop_tags: str = ", ".join(config.LOOP_FILENAMES)
+    loop_tags: str = ", ".join(config.discover_loop_filenames())
 
     system_prompt: str = (
         "Ти — креативний сценарист сатиричних TikTok-відео. "
@@ -695,7 +696,7 @@ def _truncate(text: str, max_chars: int) -> str:
 
 def _validate_loop_tag(loop_tag: Any) -> str:
     """Validate a loop tag, falling back to a safe default on hallucination."""
-    if isinstance(loop_tag, str) and loop_tag.strip() in config.LOOP_FILENAMES:
+    if isinstance(loop_tag, str) and loop_tag.strip() in config.discover_loop_filenames():
         return loop_tag.strip()
     logger.warning(
         "Invalid loop_tag %r; falling back to %s.",
@@ -818,6 +819,10 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         Process exit code (``0`` on success, ``1`` on failure).
     """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

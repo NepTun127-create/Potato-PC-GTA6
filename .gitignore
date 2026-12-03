@@ -6,6 +6,7 @@ __pycache__/
 .eggs/
 build/
 dist/
+.pytest_cache/
 
 # --- uv / virtualenv ---
 .venv/
@@ -24,4 +25,6 @@ output/*.mp4
 Thumbs.db
 
 # --- Keep these tracked ---
-# database.db and all .gitkeep files are intentionally NOT ignored.
+# database.db, all .gitkeep files, and media assets
+# (assets/loops/*.mp4, assets/audio/*.mp3, assets/fonts/*.ttf) are
+# intentionally NOT ignored so GitHub Actions has full queue state and media.

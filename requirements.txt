@@ -6,6 +6,8 @@ charset-normalizer==3.5.3
     # via requests
 idna==3.20
     # via requests
+imageio-ffmpeg==0.8.2
+    # via pythonproject1
 python-dotenv==1.2.4
     # via pythonproject1
 requests==2.34.2
