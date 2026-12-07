@@ -21,32 +21,28 @@ TikTok без жодного ручного втручання.
 3. прожене весь набір unit-тестів;
 4. згенерує вертикальне відео `1080x1920` у **офлайн-режимі** (без API-ключів
    та без системного FFmpeg — використовується вбудований `imageio-ffmpeg`);
-5. автоматично відкриє готовий `.mp4` у стандартному програвачі.
+5. перегенерує дашборд Mission Control (`docs\index.html`);
+6. автоматично відкриє готовий `.mp4` у стандартному програвачі.
 
 ### Linux / macOS
 ```bash
 ./demo.sh
 # або напряму:
 uv run python -m src.main --dry-run
+uv run python -m src.dashboard
 ```
 
 ---
 
 ## 🏗️ Архітектура системи
 
-```mermaid
-flowchart LR
-    A[OpenRouter LLM<br/>Adaptive Rate Limiter<br/>+ Offline Fallback] --> B[(SQLite Queue<br/>database.db)]
-    B --> C[FFmpeg Compositor<br/>FPS 60→0.4 · 144p Pixelation<br/>Thermal Glow · Cyrillic Banners · SFX]
-    C --> D[TikTok Content Posting API v2<br/>OAuth2]
-    D --> E[GitHub Actions<br/>24/7 Cloud]
-```
-
 ASCII-варіант:
 
 ```
-OpenRouter LLM ──► SQLite Queue ──► FFmpeg Renderer ──► TikTok API v2 ──► GitHub Actions
- (rate limiter)     (database.db)   (potato-PC FX)      (OAuth2)          (daily cron)
+OpenRouter LLM ──► Critic (LLM-as-a-Judge) ──► SQLite Queue ──► FFmpeg Renderer ──► TikTok API v2 ──► GitHub Actions
+ (rate limiter)     (self-correction loop)      (database.db)   (potato-PC FX)      (OAuth2)          (daily cron)
+        ▲                                                                                │
+        └──────────── TikTok Analytics (closed-loop few-shot feedback) ◄────────────────┘
 ```
 
 ---
@@ -59,11 +55,32 @@ OpenRouter LLM ──► SQLite Queue ──► FFmpeg Renderer ──► TikTok
   text-generation моделей на OpenRouter.
 - **Курований офлайн-фолбек** — банк із 10 готових українських сценаріїв, що
   гарантує роботу конвеєра навіть без інтернету та API-ключів.
+- **Multi-Agent LLM-as-a-Judge** — окремий Critic-агент (`critic.py`) оцінює
+  кожен сценарій за гумором, чистотою української та абсурдним контрастом
+  (зважена оцінка 0.4/0.3/0.3), з крос-модельним anti-bias вибором і
+  детермінованим офлайн-евристичним суддею.
+- **Обмежена самокорекція (Best-of-N)** — відхилені сценарії переписуються з
+  точним фідбеком критика до `CRITIC_MAX_REVISION_ROUNDS` раундів, зберігаючи
+  найвищу оцінку для кожного слота.
 - **Детермінований FFmpeg-статтер** — `select`-базований динамічний дроп FPS
   (60 → 0.4) без невалідних time-varying `fps`-виразів.
+- **5 режимів «смерті» ПК** — `thermal_meltdown`, `bsod_crash`,
+  `powerpoint_slideshow`, `jet_takeoff`, `vram_artifact_hell` з унікальною
+  FFmpeg-хореографією (синій екран, артефакти VRAM, турбінний розгін тощо).
+- **Український нейро-голос (edge-tts)** — озвучення сценаріїв голосами
+  `uk-UA-OstapNeural` / `uk-UA-PolinaNeural` з кешуванням і повною
+  офлайн-безпекою (мовчки пропускається без мережі).
+- **Автентичний MSI Afterburner OSD** — бурштиновий RivaTuner-оверлей
+  (GPU/VRAM/CPU/FAN/FPS) у верхньому лівому куті кожного відео.
+- **Замкнений цикл аналітики** — синхронізація метрик TikTok
+  (перегляди/лайки/коментарі/репости) назад у `database.db` та few-shot
+  ін'єкція найуспішніших сценаріїв у промпт генератора.
+- **Mission Control Dashboard** — самодостатній dark-mode дашборд
+  (`docs/index.html`) з KPI-картками, Chart.js-графіками та інтерактивною
+  стрічкою сценаріїв, готовий до хостингу на GitHub Pages.
 - **Життєвий цикл OAuth2** — автоматичний refresh та ротація токенів TikTok.
-- **Stateless CI** — збереження стану черги `database.db` назад у репозиторій
-  через GitHub Actions.
+- **Stateless CI** — збереження стану черги `database.db` та дашборду назад у
+  репозиторій через GitHub Actions.
 
 ---
 
@@ -75,16 +92,23 @@ OpenRouter LLM ──► SQLite Queue ──► FFmpeg Renderer ──► TikTok
 ├── assets/
 │   ├── loops/                         # вертикальні .mp4 лупи реакцій
 │   ├── audio/                         # фонові SFX (вентилятор, будильник…)
-│   └── fonts/                         # жирний кириличний .ttf шрифт
+│   ├── fonts/                         # жирний кириличний .ttf шрифт
+│   └── tts/                           # кешовані .mp3 озвучки (не в Git)
+├── docs/
+│   └── index.html                     # Mission Control дашборд (GitHub Pages)
 ├── output/                            # тимчасові зрендерені відео
 ├── src/
 │   ├── config.py                      # шляхи, константи, FFmpeg-резолвер
-│   ├── database.py                    # SQLite-шар (схема + CRUD)
+│   ├── database.py                    # SQLite-шар (схема + CRUD + міграції)
 │   ├── exceptions.py                  # спільна ієрархія помилок
 │   ├── rate_limiter.py                # sliding-window + failover-роутер
 │   ├── planner.py                     # Stage 3 — OpenRouter + офлайн-фолбек
-│   ├── renderer.py                    # Stage 4 — FFmpeg-конвеєр
+│   ├── critic.py                      # Multi-Agent QC — LLM-as-a-Judge
+│   ├── renderer.py                    # Stage 4 — FFmpeg-конвеєр + OSD
+│   ├── tts.py                         # edge-tts озвучка (офлайн-безпечна)
 │   ├── publisher.py                   # Stage 5 — TikTok API v2 + OAuth2
+│   ├── analytics.py                   # TikTok-аналітика (замкнений цикл)
+│   ├── dashboard.py                   # генератор Mission Control дашборду
 │   └── main.py                        # оркестратор конвеєра
 ├── tests/                             # unit-тести (unittest)
 ├── demo_windows.bat                   # one-click демо для Windows
@@ -124,7 +148,11 @@ uv run python -m src.publisher --exchange-code "<CODE_OR_URL>"
 ```bash
 uv run python -m src.main --dry-run      # прев'ю без публікації
 uv run python -m src.main                # повний цикл + публікація
+uv run python -m src.main --sync-metrics # синхронізація аналітики + цикл
 uv run python -m src.renderer --preview  # лише рендер наступного сценарію
+uv run python -m src.analytics --sync-metrics  # лише синхронізація метрик
+uv run python -m src.analytics --top     # топ-сценарії за залученістю
+uv run python -m src.dashboard           # перегенерувати docs/index.html
 ```
 
 ### 4. GitHub Secrets для 24/7 хмари

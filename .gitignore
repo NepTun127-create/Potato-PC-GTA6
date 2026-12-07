@@ -18,6 +18,9 @@ venv/
 # --- Output artifacts ---
 output/*.mp4
 
+# --- Cached TTS speech (keep the .gitkeep) ---
+assets/tts/*.mp3
+
 # --- IDE / OS ---
 .idea/
 .vscode/
@@ -25,6 +28,7 @@ output/*.mp4
 Thumbs.db
 
 # --- Keep these tracked ---
-# database.db, all .gitkeep files, and media assets
+# database.db, all .gitkeep files, media assets, and docs/index.html
 # (assets/loops/*.mp4, assets/audio/*.mp3, assets/fonts/*.ttf) are
 # intentionally NOT ignored so GitHub Actions has full queue state and media.
+# docs/index.html (the Mission Control dashboard) is intentionally NOT ignored.

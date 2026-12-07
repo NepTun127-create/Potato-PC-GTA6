@@ -65,5 +65,34 @@ class DiscoverLoopFilenamesTests(unittest.TestCase):
         self.assertEqual(result, config.DEFAULT_LOOP_FILENAMES)
 
 
+class DemoWindowsBatTests(unittest.TestCase):
+    """``demo_windows.bat`` is safe for any clean Windows ``cmd.exe``."""
+
+    def _bat_bytes(self) -> bytes:
+        bat_path = config.PROJECT_ROOT / "demo_windows.bat"
+        return bat_path.read_bytes()
+
+    def test_uses_crlf_line_endings(self) -> None:
+        data = self._bat_bytes()
+        self.assertIn(b"\r\n", data)
+        # No bare LF without a preceding CR.
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+
+    def test_contains_no_non_ascii_bytes(self) -> None:
+        data = self._bat_bytes()
+        non_ascii = [byte for byte in data if byte > 127]
+        self.assertEqual(non_ascii, [])
+
+    def test_sets_working_directory_and_utf8(self) -> None:
+        text = self._bat_bytes().decode("ascii")
+        self.assertIn('cd /d "%~dp0"', text)
+        self.assertIn('set "PYTHONUTF8=1"', text)
+        self.assertIn('set "PYTHONIOENCODING=utf-8"', text)
+
+    def test_checks_py_launcher_before_python(self) -> None:
+        text = self._bat_bytes().decode("ascii")
+        self.assertLess(text.index("py -3"), text.index("python -c"))
+
+
 if __name__ == "__main__":
     unittest.main()
