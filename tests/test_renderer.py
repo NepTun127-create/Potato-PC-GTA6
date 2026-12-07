@@ -122,6 +122,107 @@ class FilterComplexTests(unittest.TestCase):
         self.assertNotIn("amix", fc)
 
 
+class FailureModeFilterTests(unittest.TestCase):
+    """Five distinct failure-mode FFmpeg choreographies."""
+
+    def _build(self, failure_mode: str, has_audio: bool = True) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hook = tmp_dir / "hook.txt"
+            spec = tmp_dir / "spec.txt"
+            hook.write_text("hook", encoding="utf-8")
+            spec.write_text("spec", encoding="utf-8")
+            return renderer._build_filter_complex(
+                hook, spec, Path("/fonts/f.ttf"), 60, 0.4, has_audio,
+                failure_mode,
+            )
+
+    def test_all_modes_build_valid_graphs(self) -> None:
+        for mode in config.FAILURE_MODES:
+            fc = self._build(mode)
+            self.assertIn("1080:1920", fc)
+            self.assertIn("[vout]", fc)
+            self.assertIn("[aout]", fc)
+
+    def test_bsod_crash_renders_blue_screen_and_mutes_audio(self) -> None:
+        fc = self._build("bsod_crash")
+        self.assertIn("#0078D7", fc)
+        self.assertIn("CRITICAL_PROCESS_DIED", fc)
+        self.assertIn("volume=0:enable='gte(t,5.05)'", fc)
+
+    def test_jet_takeoff_scales_and_shakes_within_bounds(self) -> None:
+        fc = self._build("jet_takeoff")
+        self.assertIn("1120:1980", fc)
+        self.assertIn("crop=1080:1920:'20+14*sin(t*55)':'30+14*cos(t*48)'", fc)
+        self.assertIn("999 FPS", fc)
+        self.assertIn("0.1 FPS CRITICAL", fc)
+
+    def test_vram_artifact_hell_uses_atrim_acrusher_concat(self) -> None:
+        fc = self._build("vram_artifact_hell")
+        self.assertIn("atrim=0:4", fc)
+        self.assertIn("atrim=4:10", fc)
+        self.assertIn("acrusher=bits=4:mode=log:aa=1", fc)
+        self.assertIn("concat=n=2:v=0:a=1", fc)
+        self.assertIn("negate", fc)
+        self.assertIn("hue=h='(t-4)*140'", fc)
+        self.assertNotIn("acrusher=bits=4:mode=log:aa=1:enable=", fc)
+
+    def test_powerpoint_slideshow_uses_select_and_grid(self) -> None:
+        fc = self._build("powerpoint_slideshow")
+        self.assertIn("mod(n,15)", fc)
+        self.assertIn("mod(n,45)", fc)
+        self.assertIn("drawgrid", fc)
+
+    def test_thermal_meltdown_is_default(self) -> None:
+        fc = self._build("thermal_meltdown")
+        self.assertIn("gamma_r", fc)
+        self.assertIn("overlay=enable='gt(t,4)'", fc)
+
+
+class SelectErrorSfxModeTests(unittest.TestCase):
+    """Mode-aware error SFX selection."""
+
+    def test_thermal_prefers_kettle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / "kettle_whistle.mp3").write_bytes(b"x")
+            (audio / "alarm.mp3").write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio):
+                result = renderer._select_error_sfx("thermal_meltdown")
+        self.assertEqual(result.name, "kettle_whistle.mp3")
+
+    def test_powerpoint_prefers_alarm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / "alarm_clock.mp3").write_bytes(b"x")
+            (audio / "kettle.mp3").write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio):
+                result = renderer._select_error_sfx("powerpoint_slideshow")
+        self.assertEqual(result.name, "alarm_clock.mp3")
+
+    def test_bsod_prefers_thud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / "thud.mp3").write_bytes(b"x")
+            (audio / "alarm.mp3").write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio):
+                result = renderer._select_error_sfx("bsod_crash")
+        self.assertEqual(result.name, "thud.mp3")
+
+    def test_falls_back_to_random_when_no_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp)
+            (audio / renderer.FAN_NOISE_FILENAME).write_bytes(b"x")
+            (audio / "random.mp3").write_bytes(b"x")
+            with patch("src.config.AUDIO_DIR", audio), \
+                 patch("src.renderer.random.choice", side_effect=lambda seq: seq[0]):
+                result = renderer._select_error_sfx("thermal_meltdown")
+        self.assertEqual(result.name, "random.mp3")
+
+
 class FfmpegCommandTests(unittest.TestCase):
     """FFmpeg command-line assembly."""
 
@@ -255,6 +356,81 @@ class SelectErrorSfxTests(unittest.TestCase):
             with patch("src.config.AUDIO_DIR", audio):
                 result = renderer._select_error_sfx()
         self.assertIsNone(result)
+
+
+class AfterburnerOsdTests(unittest.TestCase):
+    """RivaTuner/Afterburner OSD telemetry text and drawtext fragment."""
+
+    def test_osd_text_has_four_lines(self) -> None:
+        text = renderer._afterburner_osd_text("thermal_meltdown", 60, 0.4)
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 4)
+        self.assertIn("GPU: 64C -> 127C", lines[0])
+        self.assertIn("VRAM: 2048/2048 MB -> 0/2048 MB", lines[1])
+        self.assertIn("FAN: 9999 RPM", lines[2])
+
+    def test_bsod_fps_line_is_halted(self) -> None:
+        text = renderer._afterburner_osd_text("bsod_crash", 60, 0.4)
+        self.assertIn("FPS: 60 -> 0 (HALTED)", text)
+
+    def test_osd_fragment_uses_textfile_and_expansion_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            textfile = Path(tmp) / "osd.txt"
+            frag = renderer._afterburner_osd(
+                "/fonts/f.ttf", "jet_takeoff", 60, 0.4, textfile
+            )
+            self.assertIn("textfile=", frag)
+            self.assertIn("expansion=none", frag)
+            self.assertIn("fontcolor=#FF8C00", frag)
+            self.assertIn("x=45:y=95", frag)
+            self.assertTrue(textfile.is_file())
+
+
+class AudioPartsTests(unittest.TestCase):
+    """3-stream TTS audio graph construction."""
+
+    def test_no_audio_no_tts_uses_anullsrc(self) -> None:
+        parts = renderer._build_audio_parts("thermal_meltdown", False, False)
+        self.assertEqual(len(parts), 1)
+        self.assertIn("anullsrc", parts[0])
+        self.assertIn("[aout]", parts[0])
+
+    def test_no_audio_with_tts_mixes_over_anullsrc(self) -> None:
+        parts = renderer._build_audio_parts("thermal_meltdown", False, True)
+        joined = ";".join(parts)
+        self.assertIn("[3:a]", joined)
+        self.assertIn("amix=inputs=2", joined)
+        self.assertIn("[aout]", joined)
+
+    def test_tts_adds_third_input_and_ducking(self) -> None:
+        parts = renderer._build_audio_parts("thermal_meltdown", True, True)
+        joined = ";".join(parts)
+        self.assertIn("amix=inputs=3", joined)
+        self.assertIn("[3:a]", joined)
+        self.assertIn("if(between(t,0.2,3.8),0.25,1)", joined)
+        self.assertIn("eval=frame", joined)
+
+    def test_no_tts_keeps_two_inputs(self) -> None:
+        parts = renderer._build_audio_parts("thermal_meltdown", True, False)
+        joined = ";".join(parts)
+        self.assertIn("amix=inputs=2", joined)
+        self.assertNotIn("[3:a]", joined)
+
+    def test_bsod_preserves_mute_tail(self) -> None:
+        parts = renderer._build_audio_parts("bsod_crash", True, False)
+        joined = ";".join(parts)
+        self.assertIn("volume=0:enable='gte(t,5.05)'", joined)
+
+    def test_vram_preserves_acrusher_without_enable(self) -> None:
+        parts = renderer._build_audio_parts("vram_artifact_hell", True, False)
+        joined = ";".join(parts)
+        self.assertIn("acrusher=bits=4:mode=log:aa=1", joined)
+        self.assertIn("concat=n=2:v=0:a=1", joined)
+
+    def test_jet_preserves_turbine_boost(self) -> None:
+        parts = renderer._build_audio_parts("jet_takeoff", True, False)
+        joined = ";".join(parts)
+        self.assertIn("volume=1.35", joined)
 
 
 if __name__ == "__main__":
