@@ -79,14 +79,38 @@ ENABLE_OFFLINE_FALLBACK: bool = _env_bool("ENABLE_OFFLINE_FALLBACK", True)
 OPENROUTER_MAX_RPM: int = _env_int("OPENROUTER_MAX_RPM", 12)
 OPENROUTER_MIN_INTERVAL: float = _env_float("OPENROUTER_MIN_INTERVAL", 1.5)
 
+# --- Critic (LLM-as-a-Judge) configuration ----------------------------------
+# Minimum weighted score required for a scenario to pass the quality gate.
+CRITIC_MIN_SCORE: float = min(10.0, max(1.0, _env_float("CRITIC_MIN_SCORE", 7.0)))
+# Maximum number of bounded self-correction (revision) rounds per batch.
+CRITIC_MAX_REVISION_ROUNDS: int = min(5, max(0, _env_int("CRITIC_MAX_REVISION_ROUNDS", 2)))
+
 # --- TikTok API configuration ----------------------------------------------
 TIKTOK_AUTH_URL: str = "https://www.tiktok.com/v2/auth/authorize/"
 TIKTOK_TOKEN_URL: str = "https://open.tiktokapis.com/v2/oauth/token/"
 TIKTOK_PUBLISH_INIT_URL: str = "https://open.tiktokapis.com/v2/post/publish/video/init/"
 TIKTOK_PUBLISH_STATUS_URL: str = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
-TIKTOK_SCOPES: str = "video.publish,video.upload"
+TIKTOK_VIDEO_LIST_URL: str = "https://open.tiktokapis.com/v2/video/list/"
+TIKTOK_VIDEO_QUERY_URL: str = "https://open.tiktokapis.com/v2/video/query/"
+TIKTOK_SCOPES: str = "video.publish,video.upload,video.list,video.query"
+# Analytics-only scopes, kept separate so tokens minted before analytics
+# support (without ``video.list``/``video.query``) still publish cleanly.
+TIKTOK_ANALYTICS_SCOPES: str = "video.list,video.query"
 TIKTOK_DEFAULT_PRIVACY: str = "SELF_ONLY"
 TIKTOK_REDIRECT_URI: str = os.getenv("TIKTOK_REDIRECT_URI", "https://example.com/callback")
+
+# --- TikTok analytics / closed-loop reinforcement --------------------------
+# Weights for (likes, comments, shares) used to compute ``engagement_score``.
+ENGAGEMENT_WEIGHTS: tuple[float, float, float] = (1.0, 2.0, 3.0)
+ENGAGEMENT_NORMALIZER: float = 100.0
+# Number of top-performing published scenarios injected as few-shot examples.
+FEW_SHOT_TOP_N: int = min(5, max(0, _env_int("FEW_SHOT_TOP_N", 3)))
+
+# --- Text-to-speech (Ukrainian neural voiceover) ----------------------------
+TTS_VOICES: tuple[str, ...] = ("uk-UA-OstapNeural", "uk-UA-PolinaNeural")
+TTS_RATE: str = "+15%"
+TTS_ENABLED: bool = _env_bool("TTS_ENABLED", True)
+TTS_CACHE_DIR: Path = ASSETS_DIR / "tts"
 
 # --- Expected loop assets ---------------------------------------------------
 # Fallback list used when ``assets/loops/`` contains no real ``*.mp4`` files.
@@ -101,6 +125,19 @@ DEFAULT_LOOP_FILENAMES: tuple[str, ...] = (
 
 # Backwards-compatible alias (kept so earlier stages/tests keep working).
 LOOP_FILENAMES: tuple[str, ...] = DEFAULT_LOOP_FILENAMES
+
+# --- Failure modes (AI-selected PC failure choreography) --------------------
+# Each scenario is assigned one of these visual/audio "failure modes" so the
+# renderer can choreograph a distinct degradation effect per joke, eliminating
+# visual repetition across TikTok posts.
+FAILURE_MODES: tuple[str, ...] = (
+    "thermal_meltdown",
+    "bsod_crash",
+    "powerpoint_slideshow",
+    "jet_takeoff",
+    "vram_artifact_hell",
+)
+DEFAULT_FAILURE_MODE: str = "thermal_meltdown"
 
 # --- Rendering configuration ------------------------------------------------
 VIDEO_WIDTH: int = 1080
@@ -121,6 +158,7 @@ REQUIRED_DIRS: tuple[Path, ...] = (
     AUDIO_DIR,
     FONTS_DIR,
     OUTPUT_DIR,
+    TTS_CACHE_DIR,
 )
 
 
