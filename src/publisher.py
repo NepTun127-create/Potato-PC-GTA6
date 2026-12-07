@@ -365,6 +365,95 @@ def publish_video(
     return publish_id
 
 
+def fetch_publish_status(
+    publish_id: str, access_token: str | None = None
+) -> dict[str, Any]:
+    """Fetch the publish status for a ``publish_id``.
+
+    On success the returned ``data`` contains ``status`` and, once the video
+    is fully processed, the public ``video_id``.
+
+    Args:
+        publish_id: The TikTok ``publish_id`` returned by :func:`publish_video`.
+        access_token: Optional access token; refreshed when omitted.
+
+    Returns:
+        The parsed ``data`` object from the status endpoint.
+
+    Raises:
+        PublisherError: On API errors.
+        PublisherAuthError: On authentication failures.
+    """
+    if access_token is None:
+        access_token = refresh_access_token()
+
+    response = requests.post(
+        config.TIKTOK_PUBLISH_STATUS_URL,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+        },
+        json={"publish_id": publish_id},
+        timeout=30,
+    )
+
+    try:
+        payload: dict[str, Any] = response.json()
+    except ValueError as exc:
+        raise PublisherError(
+            f"TikTok publish status returned non-JSON (HTTP {response.status_code})."
+        ) from exc
+
+    error_code: Any = payload.get("error", {}).get("code", "ok")
+    if response.status_code != 200 or error_code != "ok":
+        error_msg: Any = payload.get("error", {}).get("message", payload)
+        raise PublisherError(
+            f"TikTok publish status failed (HTTP {response.status_code}, "
+            f"error={error_code}): {error_msg}"
+        )
+
+    return payload.get("data", {})
+
+
+def publish_video_with_video_id(
+    video_path: Path, caption: str
+) -> tuple[str, str | None]:
+    """Publish a video and best-effort capture its public ``video_id``.
+
+    The ``video_id`` is only available after TikTok finishes processing, so
+    this performs a single best-effort status fetch. Failures here never
+    invalidate an already-uploaded video.
+
+    Args:
+        video_path: Path to the local ``.mp4`` file.
+        caption: Caption/title for the post.
+
+    Returns:
+        A ``(publish_id, video_id)`` tuple; ``video_id`` is ``None`` when the
+        status fetch fails or the video is not yet processed.
+    """
+    publish_id: str = publish_video(video_path, caption)
+    video_id: str | None = None
+    try:
+        data: dict[str, Any] = fetch_publish_status(publish_id)
+        video_id = data.get("video_id") or None
+        if video_id:
+            logger.info("Captured video_id=%s for publish_id=%s.", video_id, publish_id)
+        else:
+            logger.info(
+                "Publish status for %s has no video_id yet (status=%s).",
+                publish_id,
+                data.get("status"),
+            )
+    except (PublisherError, PublisherAuthError) as exc:
+        logger.warning(
+            "Could not fetch video_id for publish_id=%s (video already uploaded): %s",
+            publish_id,
+            exc,
+        )
+    return publish_id, video_id
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line argument parser."""
     parser = argparse.ArgumentParser(
