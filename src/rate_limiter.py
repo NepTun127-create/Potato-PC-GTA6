@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from enum import Enum
-from typing import Mapping
+from typing import Callable, Mapping
 
 from .exceptions import PlannerError
 
@@ -295,6 +295,8 @@ class ModelFailoverRouter:
         models: tuple[str, ...],
         base_cooldown_seconds: float = DEFAULT_MODEL_COOLDOWN_SECONDS,
         max_cooldown_seconds: float = 120.0,
+        telemetry: Callable[[str, str, str, int | None], None] | None = None,
+        role: str = "generator",
     ) -> None:
         if not models:
             raise ValueError("At least one candidate model is required.")
@@ -304,6 +306,17 @@ class ModelFailoverRouter:
         self._cooldown_until: dict[str, float] = {}
         self._consecutive_429s: dict[str, int] = {}
         self._lock: threading.Lock = threading.Lock()
+        self._telemetry: Callable[[str, str, str, int | None], None] | None = telemetry
+        self._role: str = role
+
+    def _record(self, model: str, outcome: str, latency_ms: int | None = None) -> None:
+        """Best-effort telemetry recording; never raises."""
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry(model, self._role, outcome, latency_ms)
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("Telemetry recording failed for model %s.", model, exc_info=True)
 
     def mark_rate_limited(self, model: str, info: RateLimitInfo) -> float:
         """Put ``model`` on cooldown and return the applied cooldown seconds.
@@ -327,13 +340,15 @@ class ModelFailoverRouter:
                 info.scope.value,
                 cooldown,
             )
+            self._record(model, "rate_limited")
             return cooldown
 
-    def mark_success(self, model: str) -> None:
+    def mark_success(self, model: str, latency_ms: int | None = None) -> None:
         """Clear any cooldown and consecutive-429 counter for ``model``."""
         with self._lock:
             self._consecutive_429s.pop(model, None)
             self._cooldown_until.pop(model, None)
+        self._record(model, "success", latency_ms)
 
     def mark_failed(self, model: str) -> None:
         """Exclude ``model`` from selection for the remainder of this request.
@@ -346,6 +361,7 @@ class ModelFailoverRouter:
         with self._lock:
             if model not in self._cooldown_until:
                 self._cooldown_until[model] = time.monotonic() + self._base_cooldown
+        self._record(model, "error")
 
     def select_model(self, max_wait_seconds: float = 20.0) -> str:
         """Return the next healthy model, waiting briefly if all are cooling.

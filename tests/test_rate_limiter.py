@@ -212,5 +212,44 @@ class ModelFailoverRouterTests(unittest.TestCase):
         self.assertEqual(second, 10.0)
 
 
+class TelemetryTests(unittest.TestCase):
+    """Best-effort telemetry hooks on the failover router."""
+
+    def test_records_success_with_latency(self) -> None:
+        calls: list[tuple] = []
+        router = ModelFailoverRouter(
+            ("m1",), telemetry=lambda *a: calls.append(a), role="generator"
+        )
+        router.mark_success("m1", latency_ms=42)
+        self.assertEqual(calls, [("m1", "generator", "success", 42)])
+
+    def test_records_rate_limited(self) -> None:
+        calls: list[tuple] = []
+        router = ModelFailoverRouter(
+            ("m1",), telemetry=lambda *a: calls.append(a), role="critic"
+        )
+        router.mark_rate_limited("m1", RateLimitInfo(RateLimitScope.MODEL_COOLDOWN, 5.0))
+        self.assertEqual(calls, [("m1", "critic", "rate_limited", None)])
+
+    def test_records_failed(self) -> None:
+        calls: list[tuple] = []
+        router = ModelFailoverRouter(("m1",), telemetry=lambda *a: calls.append(a))
+        router.mark_failed("m1")
+        self.assertEqual(calls, [("m1", "generator", "error", None)])
+
+    def test_telemetry_none_is_noop(self) -> None:
+        router = ModelFailoverRouter(("m1",))
+        router.mark_success("m1")  # must not raise
+        router.mark_failed("m1")
+        router.mark_rate_limited("m1", RateLimitInfo(RateLimitScope.MODEL_COOLDOWN, 5.0))
+
+    def test_telemetry_exception_is_swallowed(self) -> None:
+        def boom(*_a: object) -> None:
+            raise RuntimeError("telemetry down")
+
+        router = ModelFailoverRouter(("m1",), telemetry=boom)
+        router.mark_success("m1")  # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()
