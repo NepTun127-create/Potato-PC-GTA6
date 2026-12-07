@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 import requests
 
+from src import critic
+from src import config
 from src import database
 from src import planner
 
@@ -56,6 +58,20 @@ def _valid_item(
     }
 
 
+def _passing_verdicts(count: int) -> list[critic.CriticVerdict]:
+    """Build ``count`` passing critic verdicts for self-correction tests."""
+    return [
+        critic.CriticVerdict(
+            index=i,
+            humor_score=9.0,
+            ukrainian_score=9.0,
+            contrast_score=9.0,
+            feedback="Чудовий сценарій.",
+        )
+        for i in range(count)
+    ]
+
+
 class EnsureContentPlanTests(unittest.TestCase):
     """Orchestration: threshold skip and force override."""
 
@@ -73,17 +89,26 @@ class EnsureContentPlanTests(unittest.TestCase):
 
     @patch("src.planner._discover_free_text_models", return_value=())
     @patch("src.planner.database.insert_scenarios", return_value=3)
+    @patch("src.critic.evaluate_scenarios_batch")
     @patch("src.planner.requests.post")
     @patch("src.planner.database.count_planned_items", return_value=2)
     @patch("src.planner.database.init_db")
     @patch("src.planner._get_api_key", return_value="test-key")
     def test_force_bypasses_threshold(
-        self, mock_key, mock_init, mock_count, mock_post, mock_insert, mock_discover
+        self,
+        mock_key,
+        mock_init,
+        mock_count,
+        mock_post,
+        mock_critic,
+        mock_insert,
+        mock_discover,
     ) -> None:
         payload = [_valid_item(), _valid_item(), _valid_item()]
         mock_post.return_value = _FakeResponse(
             200, json_body=_envelope(json.dumps(payload))
         )
+        mock_critic.return_value = _passing_verdicts(3)
 
         result = planner.ensure_content_plan(min_threshold=2, batch_size=3, force=True)
 
@@ -183,6 +208,26 @@ class SanitizationTests(unittest.TestCase):
         self.assertIsNotNone(scenario)
         self.assertEqual(scenario["fps_start"], planner.FPS_START_MAX)
         self.assertEqual(scenario["fps_end"], planner.FPS_END_MAX)
+
+    def test_valid_failure_mode_preserved(self) -> None:
+        item = _valid_item()
+        item["failure_mode"] = "jet_takeoff"
+        scenario = planner._sanitize_scenario(item)
+        self.assertIsNotNone(scenario)
+        self.assertEqual(scenario["failure_mode"], "jet_takeoff")
+
+    def test_invalid_failure_mode_falls_back(self) -> None:
+        item = _valid_item()
+        item["failure_mode"] = "not_a_real_mode"
+        scenario = planner._sanitize_scenario(item)
+        self.assertIsNotNone(scenario)
+        self.assertEqual(scenario["failure_mode"], config.DEFAULT_FAILURE_MODE)
+
+    def test_missing_failure_mode_defaults(self) -> None:
+        item = _valid_item()
+        scenario = planner._sanitize_scenario(item)
+        self.assertIsNotNone(scenario)
+        self.assertEqual(scenario["failure_mode"], config.DEFAULT_FAILURE_MODE)
 
     def test_missing_text_fields_dropped(self) -> None:
         raw = [{"hook_text": "", "spec_text": "x", "loop_tag": "panic_sweat.mp4"}]
@@ -481,6 +526,188 @@ class OfflineFallbackTests(unittest.TestCase):
         with self.assertRaises(planner.PlannerError):
             planner.ensure_content_plan(batch_size=2, force=True, allow_fallback=False)
         mock_insert.assert_not_called()
+
+
+def _verdict(
+    index: int,
+    humor: float = 9.0,
+    ukrainian: float = 9.0,
+    contrast: float = 9.0,
+    feedback: str = "чудово",
+) -> critic.CriticVerdict:
+    """Build a single critic verdict with explicit scores."""
+    return critic.CriticVerdict(
+        index=index,
+        humor_score=humor,
+        ukrainian_score=ukrainian,
+        contrast_score=contrast,
+        feedback=feedback,
+    )
+
+
+class SelfCorrectionTests(unittest.TestCase):
+    """Bounded Best-of-N self-correction loop in ``_apply_critic_quality_gate``."""
+
+    def _scenarios(self, count: int = 2) -> list[dict]:
+        return [
+            {
+                "hook_text": f"GTA 6 НА СЛАБКОМУ НОУТІ {i}",
+                "spec_text": "Intel Celeron, 4 ГБ RAM",
+                "loop_tag": "panic_sweat.mp4",
+                "fps_start": 60,
+                "fps_end": 0.4,
+            }
+            for i in range(count)
+        ]
+
+    @patch("src.planner._revise_rejected_scenarios")
+    @patch("src.critic.evaluate_scenarios_batch")
+    def test_rejected_scenario_triggers_revision_with_feedback(
+        self, mock_critic, mock_revise
+    ) -> None:
+        scenarios = self._scenarios(2)
+        # First evaluation: slot 0 passes, slot 1 fails.
+        mock_critic.side_effect = [
+            [_verdict(0), _verdict(1, humor=5.0, ukrainian=5.0, contrast=5.0, feedback="занадто генерично")],
+            [_verdict(0, feedback="виправлено")],
+        ]
+        revised = {
+            "hook_text": "GTA 6 НА СЛАБКОМУ НОУТІ 1 (виправлено)",
+            "spec_text": "Intel Celeron, 4 ГБ RAM, вогнегасник",
+            "loop_tag": "panic_sweat.mp4",
+            "fps_start": 60,
+            "fps_end": 0.4,
+        }
+        mock_revise.return_value = [revised]
+
+        result = planner._apply_critic_quality_gate(scenarios, "gen-model", "key")
+
+        # Revision was called once with the rejected scenario + its feedback.
+        mock_revise.assert_called_once()
+        rejected_arg = mock_revise.call_args[0][0]
+        feedback_arg = mock_revise.call_args[0][1]
+        self.assertEqual(len(rejected_arg), 1)
+        self.assertEqual(rejected_arg[0]["hook_text"], "GTA 6 НА СЛАБКОМУ НОУТІ 1")
+        self.assertEqual(feedback_arg, ["занадто генерично"])
+
+        # Slot 1 was revised and its revision_count incremented.
+        self.assertEqual(result[1]["revision_count"], 1)
+        self.assertEqual(result[1]["hook_text"], "GTA 6 НА СЛАБКОМУ НОУТІ 1 (виправлено)")
+        self.assertEqual(result[0]["revision_count"], 0)
+        # All scenarios carry critic metadata.
+        for scenario in result:
+            self.assertIn("critic_score", scenario)
+            self.assertIn("critic_feedback", scenario)
+            self.assertEqual(scenario["generator_model"], "gen-model")
+
+    @patch("src.planner._revise_rejected_scenarios")
+    @patch("src.critic.evaluate_scenarios_batch")
+    def test_stops_at_max_revision_rounds(self, mock_critic, mock_revise) -> None:
+        scenarios = self._scenarios(1)
+        # Always fail, so every round triggers a revision.
+        mock_critic.return_value = [
+            _verdict(0, humor=5.0, ukrainian=5.0, contrast=5.0, feedback="погано")
+        ]
+        mock_revise.return_value = [self._scenarios(1)[0]]
+
+        with patch.object(planner.config, "CRITIC_MAX_REVISION_ROUNDS", 2):
+            result = planner._apply_critic_quality_gate(scenarios, "gen", "key")
+
+        self.assertEqual(mock_revise.call_count, 2)
+        self.assertEqual(result[0]["revision_count"], 2)
+
+    @patch("src.planner._revise_rejected_scenarios")
+    @patch("src.critic.evaluate_scenarios_batch")
+    def test_keeps_best_of_n_candidate(self, mock_critic, mock_revise) -> None:
+        scenarios = self._scenarios(1)
+        # First: fail (5.0). Revision returns a better scenario; second: pass (8.0).
+        mock_critic.side_effect = [
+            [_verdict(0, humor=5.0, ukrainian=5.0, contrast=5.0, feedback="погано")],
+            [_verdict(0, humor=8.0, ukrainian=8.0, contrast=8.0, feedback="краще")],
+        ]
+        better = {
+            "hook_text": "GTA 6 НА СЛАБКОМУ НОУТІ (краще)",
+            "spec_text": "Intel Celeron, 4 ГБ RAM, вогнегасник",
+            "loop_tag": "panic_sweat.mp4",
+            "fps_start": 60,
+            "fps_end": 0.4,
+        }
+        mock_revise.return_value = [better]
+
+        result = planner._apply_critic_quality_gate(scenarios, "gen", "key")
+
+        self.assertEqual(result[0]["hook_text"], "GTA 6 НА СЛАБКОМУ НОУТІ (краще)")
+        self.assertEqual(result[0]["critic_score"], 8.0)
+        self.assertEqual(result[0]["revision_count"], 1)
+
+    @patch("src.planner._revise_rejected_scenarios")
+    @patch("src.critic.evaluate_scenarios_batch")
+    def test_keeps_original_when_revision_not_better(self, mock_critic, mock_revise) -> None:
+        scenarios = self._scenarios(1)
+        # First: fail (5.0). Revision returns a worse scenario; second: fail (4.0).
+        mock_critic.side_effect = [
+            [_verdict(0, humor=5.0, ukrainian=5.0, contrast=5.0, feedback="погано")],
+            [_verdict(0, humor=4.0, ukrainian=4.0, contrast=4.0, feedback="ще гірше")],
+        ]
+        mock_revise.return_value = [self._scenarios(1)[0]]
+
+        with patch.object(planner.config, "CRITIC_MAX_REVISION_ROUNDS", 1):
+            result = planner._apply_critic_quality_gate(scenarios, "gen", "key")
+
+        # Original kept because the revision scored lower.
+        self.assertEqual(result[0]["hook_text"], "GTA 6 НА СЛАБКОМУ НОУТІ 0")
+        self.assertEqual(result[0]["critic_score"], 5.0)
+        self.assertEqual(result[0]["revision_count"], 1)
+
+
+class FewShotBlockTests(unittest.TestCase):
+    """Few-shot prompt injection from top-performing scenarios."""
+
+    def test_returns_empty_when_no_rows(self) -> None:
+        with patch("src.planner.database.get_top_performing_published", return_value=[]):
+            self.assertEqual(planner._build_few_shot_block(), "")
+
+    def test_returns_empty_on_database_error(self) -> None:
+        with patch(
+            "src.planner.database.get_top_performing_published",
+            side_effect=RuntimeError("db down"),
+        ):
+            self.assertEqual(planner._build_few_shot_block(), "")
+
+    def test_formats_top_rows_as_json(self) -> None:
+        rows = [
+            {
+                "hook_text": "GTA 6 НА ОФІСНОМУ НОУТІ",
+                "spec_text": "spec",
+                "failure_mode": "jet_takeoff",
+                "loop_tag": "panic_sweat.mp4",
+                "views": 100,
+                "likes": 10,
+                "engagement_score": 12.5,
+            }
+        ]
+        with patch("src.planner.database.get_top_performing_published", return_value=rows):
+            block = planner._build_few_shot_block()
+        self.assertIn("GTA 6 НА ОФІСНОМУ НОУТІ", block)
+        self.assertIn("jet_takeoff", block)
+        self.assertIn("НЕ копіюй", block)
+
+    def test_injects_into_messages(self) -> None:
+        rows = [
+            {
+                "hook_text": "hook",
+                "spec_text": "spec",
+                "failure_mode": "jet_takeoff",
+                "loop_tag": "panic_sweat.mp4",
+                "views": 1,
+                "likes": 0,
+                "engagement_score": 0.0,
+            }
+        ]
+        with patch("src.planner.database.get_top_performing_published", return_value=rows):
+            messages = planner._build_messages(2)
+        user_content = messages[1]["content"]
+        self.assertIn("Найуспішніші сценарії", user_content)
 
 
 if __name__ == "__main__":

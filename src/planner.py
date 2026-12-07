@@ -99,6 +99,11 @@ _DISCOVERY_CACHE_TTL_SECONDS: float = 300.0
 _discovery_cache: tuple[str, ...] | None = None
 _discovery_cache_ts: float = 0.0
 
+# Tracks the model ID that produced the most recent successful generation,
+# so the Critic can exclude it (anti-bias) without changing the public
+# ``_request_scenarios`` return signature.
+_last_generator_model: str | None = None
+
 # --- Ukrainian quality gate -------------------------------------------------
 _RUSSIAN_LETTERS: frozenset[str] = frozenset("ыэъёЫЭЪЁ")
 
@@ -110,6 +115,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "panic_sweat.mp4",
         "fps_start": 60,
         "fps_end": 0.4,
+        "failure_mode": "jet_takeoff",
     },
     {
         "hook_text": "МІЙ НОУТБУК СТАВ ГРИЛЕМ ДЛЯ GTA 6",
@@ -117,6 +123,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "laptop_fire.mp4",
         "fps_start": 45,
         "fps_end": 1.2,
+        "failure_mode": "thermal_meltdown",
     },
     {
         "hook_text": "GTA 6 ЗАВИСЛА НА ЗАСТАВЦІ — Я ТЕЖ",
@@ -124,6 +131,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "freeze_stare.mp4",
         "fps_start": 50,
         "fps_end": 0.3,
+        "failure_mode": "bsod_crash",
     },
     {
         "hook_text": "МОЛЮСЯ ЗА КОЖЕН FPS У GTA 6",
@@ -131,6 +139,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "praying_gamer.mp4",
         "fps_start": 55,
         "fps_end": 0.8,
+        "failure_mode": "powerpoint_slideshow",
     },
     {
         "hook_text": "ОБЛИЧЧЯ ПЛАВИТЬСЯ ВІД ЛАГІВ GTA 6",
@@ -138,6 +147,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "face_melt.mp4",
         "fps_start": 48,
         "fps_end": 0.5,
+        "failure_mode": "vram_artifact_hell",
     },
     {
         "hook_text": "ПЕРЕМОГА НА 2 FPS — ЦЕ ЛЕГЕНДА",
@@ -145,6 +155,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "victory_2fps.mp4",
         "fps_start": 60,
         "fps_end": 2.0,
+        "failure_mode": "powerpoint_slideshow",
     },
     {
         "hook_text": "GTA 6 ЗАПУСТИЛАСЬ — Я СПІТНІВ",
@@ -152,6 +163,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "panic_sweat.mp4",
         "fps_start": 52,
         "fps_end": 0.6,
+        "failure_mode": "thermal_meltdown",
     },
     {
         "hook_text": "НОУТБУК ГОРИТЬ, АЛЕ GTA 6 ЙДЕ",
@@ -159,6 +171,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "laptop_fire.mp4",
         "fps_start": 47,
         "fps_end": 1.5,
+        "failure_mode": "jet_takeoff",
     },
     {
         "hook_text": "ЗАСТИГЛИЙ ПОГЛЯД НА 0.3 FPS",
@@ -166,6 +179,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "freeze_stare.mp4",
         "fps_start": 50,
         "fps_end": 0.3,
+        "failure_mode": "vram_artifact_hell",
     },
     {
         "hook_text": "СВЯТА ВОДА І GTA 6 НА СЛАБКОМУ ПК",
@@ -173,6 +187,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "loop_tag": "praying_gamer.mp4",
         "fps_start": 58,
         "fps_end": 1.0,
+        "failure_mode": "bsod_crash",
     },
 )
 
@@ -224,6 +239,7 @@ def ensure_content_plan(
     try:
         api_key: str = _get_api_key()
         raw_scenarios: list[Any] = _request_scenarios(batch_size, api_key)
+        generator_model: str = _last_generator_model or config.DEFAULT_MODEL
         scenarios: list[dict[str, Any]] = _sanitize_scenarios(raw_scenarios)
     except PlannerError as exc:
         if not use_fallback:
@@ -235,17 +251,144 @@ def ensure_content_plan(
         )
         return _insert_offline_fallback(batch_size)
 
+    scenarios = _apply_critic_quality_gate(scenarios, generator_model, api_key)
+
     inserted: int = database.insert_scenarios(scenarios)
     logger.info("Inserted %d new scenario(s) into content_plan.", inserted)
     return inserted
+
+
+def _apply_critic_quality_gate(
+    scenarios: list[dict[str, Any]],
+    generator_model: str,
+    api_key: str,
+) -> list[dict[str, Any]]:
+    """Score scenarios with the Critic and self-correct rejected ones.
+
+    Runs a bounded Best-of-N self-correction loop: the Critic evaluates the
+    batch, rejected scenarios are rewritten with their exact feedback, and the
+    highest-scoring version per slot is kept. Returns scenarios enriched with
+    ``critic_score``, ``critic_feedback``, ``revision_count``, and
+    ``generator_model`` for persistence.
+    """
+    from . import critic  # lazy import to avoid a circular dependency
+
+    best_scenarios: list[dict[str, Any]] = list(scenarios)
+    best_verdicts: list[critic.CriticVerdict] = critic.evaluate_scenarios_batch(
+        best_scenarios, exclude_model=generator_model, api_key=api_key
+    )
+    revision_counts: list[int] = [0] * len(best_scenarios)
+
+    for round_idx in range(config.CRITIC_MAX_REVISION_ROUNDS):
+        rejected_indices: list[int] = [
+            i for i, verdict in enumerate(best_verdicts) if not verdict.passed
+        ]
+        if not rejected_indices:
+            break
+
+        rejected: list[dict[str, Any]] = [best_scenarios[i] for i in rejected_indices]
+        feedbacks: list[str] = [best_verdicts[i].feedback for i in rejected_indices]
+
+        try:
+            revised: list[dict[str, Any]] = _revise_rejected_scenarios(
+                rejected, feedbacks, api_key
+            )
+        except PlannerError as exc:
+            logger.warning(
+                "Revision round %d failed (%s); keeping current versions.",
+                round_idx + 1,
+                exc,
+            )
+            break
+
+        revised_verdicts: list[critic.CriticVerdict] = critic.evaluate_scenarios_batch(
+            revised, exclude_model=generator_model, api_key=api_key
+        )
+
+        for local_idx, slot_idx in enumerate(rejected_indices):
+            old_verdict: critic.CriticVerdict = best_verdicts[slot_idx]
+            new_verdict: critic.CriticVerdict = revised_verdicts[local_idx]
+            revision_counts[slot_idx] += 1
+            if new_verdict.total_score > old_verdict.total_score:
+                best_scenarios[slot_idx] = revised[local_idx]
+                best_verdicts[slot_idx] = new_verdict
+                logger.info(
+                    "Critic verdict #%d: %.1f/10 [REJECT -> REVISED to %.1f/10]",
+                    slot_idx,
+                    old_verdict.total_score,
+                    new_verdict.total_score,
+                )
+            else:
+                logger.info(
+                    "Critic verdict #%d: %.1f/10 [REJECT -> revision %.1f/10 "
+                    "not better, kept original]",
+                    slot_idx,
+                    old_verdict.total_score,
+                    new_verdict.total_score,
+                )
+
+    enriched: list[dict[str, Any]] = []
+    for i, scenario in enumerate(best_scenarios):
+        verdict: critic.CriticVerdict = best_verdicts[i]
+        status: str = "PASS" if verdict.passed else "REJECT"
+        logger.info(
+            "Critic verdict #%d: %.1f/10 [%s] (revisions=%d)",
+            i,
+            verdict.total_score,
+            status,
+            revision_counts[i],
+        )
+        enriched.append(
+            {
+                **scenario,
+                "critic_score": verdict.total_score,
+                "critic_feedback": verdict.feedback,
+                "revision_count": revision_counts[i],
+                "generator_model": generator_model,
+            }
+        )
+    return enriched
+
+
+def _revise_rejected_scenarios(
+    rejected: list[dict[str, Any]],
+    feedbacks: list[str],
+    api_key: str,
+) -> list[dict[str, Any]]:
+    """Rewrite rejected scenarios via a single targeted generator call.
+
+    Returns a sanitized list of revised scenarios aligned to ``rejected``.
+    """
+    raw, _ = _request_llm_json(
+        messages=_build_revision_messages(rejected, feedbacks),
+        api_key=api_key,
+        temperature=0.9,
+        max_tokens=4096,
+        log_label=f"Revising {len(rejected)} rejected scenario(s)",
+    )
+    revised: list[dict[str, Any]] = _sanitize_scenarios(raw)
+    if len(revised) != len(rejected):
+        logger.warning(
+            "Revision returned %d scenario(s) for %d rejected; aligning.",
+            len(revised),
+            len(rejected),
+        )
+        # Pad/truncate to preserve slot alignment.
+        while len(revised) < len(rejected):
+            revised.append(rejected[len(revised)])
+        revised = revised[: len(rejected)]
+    return revised
 
 
 def _insert_offline_fallback(batch_size: int) -> int:
     """Insert a random sample of curated offline scenarios.
 
     Avoids duplicating any ``hook_text`` already present in the database
-    where possible, sanitizes the sample, and persists it.
+    where possible, sanitizes the sample, scores it with the deterministic
+    offline critic, and persists it.
     """
+    from . import critic  # lazy import to avoid a circular dependency
+
     existing: set[str] = database.get_existing_hook_texts()
     available: list[dict[str, Any]] = [
         scenario
@@ -258,6 +401,16 @@ def _insert_offline_fallback(batch_size: int) -> int:
     sample_size: int = min(batch_size, len(available))
     sample: list[dict[str, Any]] = random.sample(available, sample_size)
     scenarios: list[dict[str, Any]] = _sanitize_scenarios(sample)
+
+    verdicts: list[critic.CriticVerdict] = critic.evaluate_scenarios_offline(
+        scenarios
+    )
+    for scenario, verdict in zip(scenarios, verdicts):
+        scenario["critic_score"] = verdict.total_score
+        scenario["critic_feedback"] = verdict.feedback
+        scenario["revision_count"] = 0
+        scenario["generator_model"] = "offline-fallback"
+
     inserted: int = database.insert_scenarios(scenarios)
     logger.info("Inserted %d offline fallback scenario(s).", inserted)
     return inserted
@@ -436,12 +589,69 @@ def _build_candidate_models(api_key: str) -> tuple[str, ...]:
 def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
     """Request scenarios from OpenRouter with pacing and smart failover.
 
+    Backwards-compatible wrapper around :func:`_request_scenarios_with_model`
+    that returns only the parsed JSON list (the generator model is discarded).
+    """
+    data, _ = _request_scenarios_with_model(batch_size, api_key)
+    return data
+
+
+def _request_scenarios_with_model(
+    batch_size: int, api_key: str
+) -> tuple[list[Any], str]:
+    """Request scenarios from OpenRouter, returning the data and generator model.
+
     Args:
         batch_size: Number of scenarios to request.
         api_key: Validated OpenRouter API key.
 
     Returns:
-        The raw parsed JSON list from a successful response.
+        A ``(data, model)`` tuple where ``data`` is the raw parsed JSON list
+        and ``model`` is the generator model ID that produced it.
+
+    Raises:
+        PlannerConfigurationError: On HTTP 401/403 (bad credentials).
+        PlannerRateLimitError: If the daily quota is exhausted or every model
+            is cooling down beyond the wait cap.
+        PlannerError: If every model/attempt is exhausted without success.
+    """
+    global _last_generator_model
+    data, model = _request_llm_json(
+        messages=_build_messages(batch_size),
+        api_key=api_key,
+        temperature=0.9,
+        max_tokens=4096,
+        log_label=f"Requesting {batch_size} scenarios",
+    )
+    _last_generator_model = model
+    return data, model
+
+
+def _record_telemetry(
+    model_id: str, role: str, outcome: str, latency_ms: int | None = None
+) -> None:
+    """Best-effort persistent model telemetry; never raises."""
+    try:
+        database.record_model_telemetry(model_id, role, outcome, latency_ms)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("Model telemetry recording failed.", exc_info=True)
+
+
+def _request_llm_json(
+    messages: list[dict[str, str]],
+    api_key: str,
+    temperature: float,
+    max_tokens: int,
+    log_label: str,
+) -> tuple[list[Any], str]:
+    """Send a single JSON-array completion to OpenRouter with pacing + failover.
+
+    Shared by scenario generation and the self-correction revision pass. The
+    payload is identical except for the messages, temperature, and log label.
+
+    Returns:
+        A ``(data, model)`` tuple where ``data`` is the parsed JSON list and
+        ``model`` is the model ID that produced it.
 
     Raises:
         PlannerConfigurationError: On HTTP 401/403 (bad credentials).
@@ -453,7 +663,11 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
         max_requests_per_minute=config.OPENROUTER_MAX_RPM,
         min_interval_seconds=config.OPENROUTER_MIN_INTERVAL,
     )
-    router: ModelFailoverRouter = ModelFailoverRouter(_build_candidate_models(api_key))
+    router: ModelFailoverRouter = ModelFailoverRouter(
+        _build_candidate_models(api_key),
+        telemetry=_record_telemetry,
+        role="generator",
+    )
     last_error: Exception | None = None
     tried: set[str] = set()
 
@@ -464,18 +678,18 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             pacer.acquire()
-            logger.info(
-                "Requesting %d scenarios from %s (attempt %d/%d)...",
-                batch_size,
-                model,
-                attempt,
-                MAX_ATTEMPTS,
-            )
+            logger.info("%s from %s (attempt %d/%d)...", log_label, model, attempt, MAX_ATTEMPTS)
+            started: float = time.monotonic()
             try:
                 response = requests.post(
                     config.OPENROUTER_ENDPOINT,
                     headers=_build_headers(api_key),
-                    json=_build_payload(batch_size, model),
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    },
                     timeout=REQUEST_TIMEOUT,
                 )
             except requests.exceptions.RequestException as exc:
@@ -494,6 +708,7 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
 
             if response.status_code == 200:
                 logger.info("Received HTTP 200 from model %s.", model)
+                latency_ms: int = int((time.monotonic() - started) * 1000)
                 try:
                     content: str = _extract_content_from_envelope(response)
                     data: list[Any] = _extract_json_array(content)
@@ -505,8 +720,8 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
                         exc,
                     )
                     break
-                router.mark_success(model)
-                return data
+                router.mark_success(model, latency_ms)
+                return data, model
 
             if response.status_code in (401, 403):
                 raise PlannerConfigurationError(
@@ -565,9 +780,46 @@ def _request_scenarios(batch_size: int, api_key: str) -> list[Any]:
 # ---------------------------------------------------------------------------
 # Prompt engineering
 # ---------------------------------------------------------------------------
+def _build_few_shot_block() -> str:
+    """Build a few-shot block from the top-performing published scenarios.
+
+    Queries :func:`database.get_top_performing_published` and formats a concise
+    JSON block of ``{hook_text, spec_text, failure_mode, loop_tag}`` with an
+    instruction to imitate (but not copy) the audience's best performers.
+    Returns an empty string when no published scenarios have views yet.
+    """
+    try:
+        top = database.get_top_performing_published(limit=config.FEW_SHOT_TOP_N)
+    except Exception:  # pragma: no cover - defensive
+        logger.warning("Could not load few-shot examples; continuing without them.")
+        return ""
+
+    if not top:
+        return ""
+
+    examples: list[dict[str, Any]] = [
+        {
+            "hook_text": str(row["hook_text"]),
+            "spec_text": str(row["spec_text"]),
+            "failure_mode": str(row["failure_mode"]),
+            "loop_tag": str(row["loop_tag"]),
+        }
+        for row in top
+    ]
+
+    block: str = (
+        "\n\nНайуспішніші сценарії твоєї аудиторії (за залученістю):\n"
+        + json.dumps(examples, ensure_ascii=False, indent=2)
+        + "\nНаслідуй комедійну структуру, темп і контраст цих найуспішніших "
+        "сценаріїв аудиторії, але НЕ копіюй їх дослівно."
+    )
+    return block
+
+
 def _build_messages(batch_size: int) -> list[dict[str, str]]:
     """Build the system and user prompts for scenario generation."""
     loop_tags: str = ", ".join(config.discover_loop_filenames())
+    failure_modes: str = ", ".join(config.FAILURE_MODES)
 
     system_prompt: str = (
         "Ти — креативний сценарист сатиричних TikTok-відео. "
@@ -590,6 +842,7 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
    - "loop_tag": строго один із дозволених файлів: {loop_tags}.
    - "fps_start": ціле число від 45 до 60.
    - "fps_end": дробове число від 0.1 до 2.5.
+   - "failure_mode": строго один із: {failure_modes}.
 3. Семантично підбирай loop_tag під сценарій:
    - panic_sweat.mp4 — паніка, піт, страх.
    - freeze_stare.mp4 — зависання, застиглий погляд.
@@ -597,7 +850,13 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
    - praying_gamer.mp4 — геймер молиться про FPS.
    - face_melt.mp4 — обличчя плавиться від лагів.
    - victory_2fps.mp4 — перемога на 2 FPS.
-4. Пиши чистою, природною українською. Заборонено російські слова, русизми,
+4. Семантично підбирай failure_mode під панчлайн жарту:
+   - "thermal_meltdown" — перегрів, плавлення GPU, охолодження пельменями/льодом/вогнегасником.
+   - "bsod_crash" — крах Windows, синій екран смерті, зависання драйвера/системи.
+   - "powerpoint_slideshow" — миттєве слайдшоу на 1 FPS з першої секунди.
+   - "jet_takeoff" — оглушлива турбіна кулера, ноутбук злітає зі столу.
+   - "vram_artifact_hell" — вмираюча відеопам'ять, психоделічні артефакти кольорів, стародавня офісна відеокарта.
+5. Пиши чистою, природною українською. Заборонено російські слова, русизми,
    літери ы, э, ъ, ё та ламаний машинний переклад.
 
 Приклади (наслідуй гумор, формат і ліміти):
@@ -608,18 +867,78 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
     "spec_text": "Intel Celeron, 4 ГБ RAM, вентилятор як турбіна літака, графіка на мінімалках",
     "loop_tag": "panic_sweat.mp4",
     "fps_start": 60,
-    "fps_end": 0.4
+    "fps_end": 0.4,
+    "failure_mode": "jet_takeoff"
   }},
   {{
     "hook_text": "МІЙ НОУТБУК ПЕРЕТВОРИВСЯ НА ГРИЛЬ",
     "spec_text": "Охолодження — пакет замороженого горошку, FPS падає швидше за температуру",
     "loop_tag": "laptop_fire.mp4",
     "fps_start": 45,
-    "fps_end": 1.2
+    "fps_end": 1.2,
+    "failure_mode": "thermal_meltdown"
   }}
 ]
 
 Тепер згенеруй {batch_size} нових унікальних сценаріїв."""
+
+    user_prompt += _build_few_shot_block()
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def _build_revision_messages(
+    rejected: list[dict[str, Any]], feedbacks: list[str]
+) -> list[dict[str, str]]:
+    """Build the targeted rewrite prompt for rejected scenarios.
+
+    Sends only the rejected scenarios plus their exact critic feedback back to
+    the generator, instructing it to rewrite each joke while preserving the
+    valid ``loop_tag`` and character limits.
+    """
+    loop_tags: str = ", ".join(config.discover_loop_filenames())
+    failure_modes: str = ", ".join(config.FAILURE_MODES)
+
+    system_prompt: str = (
+        "Ти — креативний сценарист сатиричних TikTok-відео про запуск GTA 6 "
+        "на безнадійно слабких ноутбуках. Редактор відхилив твої сценарії. "
+        "Перепиши кожен жарт, враховуючи конкретну критику, але збережи "
+        "валідний loop_tag, failure_mode і ліміти символів. Пиши чистою, "
+        "природною українською без русизмів і літер ы, э, ъ, ё. Відповідай "
+        "ТІЛЬКИ валідним JSON-масивом об'єктів, без markdown і пояснень."
+    )
+
+    items: list[dict[str, Any]] = []
+    for scenario, feedback in zip(rejected, feedbacks):
+        items.append(
+            {
+                "original": {
+                    "hook_text": scenario.get("hook_text", ""),
+                    "spec_text": scenario.get("spec_text", ""),
+                    "loop_tag": scenario.get("loop_tag", ""),
+                    "fps_start": scenario.get("fps_start", 60),
+                    "fps_end": scenario.get("fps_end", 0.4),
+                    "failure_mode": scenario.get(
+                        "failure_mode", config.DEFAULT_FAILURE_MODE
+                    ),
+                },
+                "critic_feedback": feedback,
+            }
+        )
+
+    user_prompt: str = (
+        "Перепиши наступні відхилені сценарії, виправивши критику редактора. "
+        "Виведи ТІЛЬКИ JSON-масив з рівно "
+        f"{len(rejected)} об'єктами у тому ж порядку. Кожен об'єкт має "
+        "містити ТІЛЬКИ ключі: hook_text (до 55 символів), spec_text "
+        "(до 95 символів), loop_tag (один із: "
+        f"{loop_tags}), fps_start (45–60), fps_end (0.1–2.5), failure_mode "
+        f"(один із: {failure_modes}).\n\n"
+        + json.dumps(items, ensure_ascii=False)
+    )
 
     return [
         {"role": "system", "content": system_prompt},
@@ -706,6 +1025,18 @@ def _validate_loop_tag(loop_tag: Any) -> str:
     return DEFAULT_LOOP_TAG
 
 
+def _validate_failure_mode(failure_mode: Any) -> str:
+    """Validate a failure mode, falling back to the default on hallucination."""
+    if isinstance(failure_mode, str) and failure_mode.strip() in config.FAILURE_MODES:
+        return failure_mode.strip()
+    logger.warning(
+        "Invalid failure_mode %r; falling back to %s.",
+        failure_mode,
+        config.DEFAULT_FAILURE_MODE,
+    )
+    return config.DEFAULT_FAILURE_MODE
+
+
 def _coerce_fps_start(value: Any) -> int:
     """Coerce and clamp ``fps_start`` to an integer within [1, 120]."""
     try:
@@ -771,6 +1102,7 @@ def _sanitize_scenario(item: Any) -> dict[str, Any] | None:
         "loop_tag": _validate_loop_tag(item.get("loop_tag")),
         "fps_start": _coerce_fps_start(item.get("fps_start")),
         "fps_end": _coerce_fps_end(item.get("fps_end")),
+        "failure_mode": _validate_failure_mode(item.get("failure_mode")),
     }
 
 
