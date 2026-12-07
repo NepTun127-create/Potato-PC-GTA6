@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import config, database, planner, publisher, renderer
+from . import analytics, config, database, planner, publisher, renderer
 from .exceptions import PublisherError, RendererError
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,11 @@ def _configure_utf8_stdio() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, Any]:
+def run_pipeline(
+    dry_run: bool = False,
+    keep_video: bool = False,
+    sync_metrics: bool = False,
+) -> dict[str, Any]:
     """Run one full pipeline iteration (plan -> render -> publish).
 
     Args:
@@ -42,6 +46,8 @@ def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, A
             item status as ``'planned'``.
         keep_video: When ``True``, retain the rendered ``.mp4`` in ``output/``
             after a successful publish.
+        sync_metrics: When ``True``, sync TikTok analytics before the pipeline
+            loop (best-effort; never blocks posting).
 
     Returns:
         A status dictionary describing the outcome.
@@ -52,6 +58,11 @@ def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, A
     """
     config.ensure_directories()
     database.init_db()
+
+    # 0. Optionally sync TikTok analytics before planning/rendering.
+    if sync_metrics:
+        updated: int = analytics.sync_metrics()
+        logger.info("Analytics sync updated %d rows.", updated)
 
     # 1. Top up the queue if fewer than 2 planned items remain.
     if database.count_planned_items() < 2:
@@ -65,6 +76,18 @@ def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, A
 
     item_id: int = int(item["id"])
     scenario: dict[str, Any] = dict(item)
+
+    critic_score = scenario.get("critic_score")
+    revision_count = scenario.get("revision_count")
+    failure_mode = scenario.get("failure_mode")
+    if critic_score is not None:
+        logger.info(
+            "Selected scenario #%d (critic_score=%.1f/10, revisions=%s, mode=%s).",
+            item_id,
+            float(critic_score),
+            revision_count if revision_count is not None else 0,
+            failure_mode if failure_mode is not None else "thermal_meltdown",
+        )
 
     # 3. Render the video.
     try:
@@ -85,13 +108,22 @@ def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, A
     # 5. Publish and record the result.
     try:
         caption: str = publisher.build_caption(scenario)
-        publish_id: str = publisher.publish_video(video_path, caption)
+        publish_id, video_id = publisher.publish_video_with_video_id(
+            video_path, caption
+        )
     except PublisherError:
         database.update_item_status(item_id, "failed")
         raise
 
     database.update_item_status(item_id, "published", tiktok_publish_id=publish_id)
-    logger.info("Item %d published (publish_id=%s).", item_id, publish_id)
+    if video_id is not None:
+        database.set_tiktok_video_id(item_id, video_id)
+    logger.info(
+        "Item %d published (publish_id=%s, video_id=%s).",
+        item_id,
+        publish_id,
+        video_id,
+    )
 
     # 6. Clean up the temporary rendered file unless requested to keep it.
     if not keep_video:
@@ -105,6 +137,7 @@ def run_pipeline(dry_run: bool = False, keep_video: bool = False) -> dict[str, A
         "status": "published",
         "item_id": item_id,
         "publish_id": publish_id,
+        "video_id": video_id,
         "video_path": str(video_path),
     }
 
@@ -125,6 +158,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep the rendered .mp4 in output/ after publishing.",
     )
+    parser.add_argument(
+        "--sync-metrics",
+        action="store_true",
+        help="Sync TikTok analytics before running the pipeline loop.",
+    )
     return parser
 
 
@@ -143,7 +181,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result: dict[str, Any] = run_pipeline(
-            dry_run=args.dry_run, keep_video=args.keep_video
+            dry_run=args.dry_run,
+            keep_video=args.keep_video,
+            sync_metrics=args.sync_metrics,
         )
         logger.info("Pipeline finished: %s", result)
         return 0
