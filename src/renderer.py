@@ -81,6 +81,34 @@ def _wrap_text(text: str, width: int = config.TEXT_WRAP_WIDTH) -> str:
     return textwrap.fill(text, width=width)
 
 
+# Typographic punctuation that the bundled font may lack; mapped to ASCII
+# equivalents so FFmpeg ``drawtext`` never renders a missing-glyph ``?`` box.
+_TYPOGRAPHIC_REPLACEMENTS: dict[str, str] = {
+    "\u2026": "...",  # horizontal ellipsis …
+    "\u2192": "->",   # rightwards arrow →
+    "\u2014": "-",    # em dash —
+    "\u2013": "-",    # en dash –
+    "\u00ab": '"',    # left guillemet «
+    "\u00bb": '"',    # right guillemet »
+}
+
+
+def _sanitize_drawtext_glyphs(text: str) -> str:
+    """Normalize ``text`` so every glyph renders cleanly in ``drawtext``.
+
+    Strips non-BMP characters (emoji and astral-plane symbols) that the
+    bundled font cannot render, and replaces typographic punctuation with
+    ASCII equivalents. This prevents missing-glyph ``?`` boxes on published
+    videos while preserving all Ukrainian Cyrillic letters.
+    """
+    cleaned: list[str] = []
+    for ch in text:
+        if ord(ch) > 0xFFFF:
+            continue
+        cleaned.append(_TYPOGRAPHIC_REPLACEMENTS.get(ch, ch))
+    return "".join(cleaned)
+
+
 def _write_textfile(text: str, directory: Path, name: str) -> Path:
     """Write ``text`` as UTF-8 into ``directory`` and return the file path.
 
@@ -574,10 +602,14 @@ def render_scenario(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         hook_file = _write_textfile(
-            _wrap_text(str(scenario["hook_text"])), tmp_dir, "hook.txt"
+            _wrap_text(_sanitize_drawtext_glyphs(str(scenario["hook_text"]))),
+            tmp_dir,
+            "hook.txt",
         )
         spec_file = _write_textfile(
-            _wrap_text(str(scenario["spec_text"])), tmp_dir, "spec.txt"
+            _wrap_text(_sanitize_drawtext_glyphs(str(scenario["spec_text"]))),
+            tmp_dir,
+            "spec.txt",
         )
         filter_complex = _build_filter_complex(
             hook_file, spec_file, font_path, fps_start, fps_end, has_audio,

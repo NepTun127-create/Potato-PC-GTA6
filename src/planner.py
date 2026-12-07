@@ -110,7 +110,7 @@ _RUSSIAN_LETTERS: frozenset[str] = frozenset("ыэъёЫЭЪЁ")
 # --- Curated offline fallback pool -----------------------------------------
 OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
     {
-        "hook_text": "GTA 6 НА НОУТІ ЗА 150$ — ЩО МОЖЕ ПІТИ НЕ ТАК?",
+        "hook_text": "GTA 6 НА НОУТІ ЗА 150$ - ЩО МОЖЕ ПІТИ НЕ ТАК?",
         "spec_text": "Intel Celeron, 4 ГБ RAM, вентилятор реве як турбіна, а FPS уже молиться",
         "loop_tag": "panic_sweat.mp4",
         "fps_start": 60,
@@ -119,14 +119,14 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
     },
     {
         "hook_text": "МІЙ НОУТБУК СТАВ ГРИЛЕМ ДЛЯ GTA 6",
-        "spec_text": "Охолодження — пакет замороженого горошку, корпус плавиться, але гра запустилась",
+        "spec_text": "Охолодження - пакет замороженого горошку, корпус плавиться, але гра запустилась",
         "loop_tag": "laptop_fire.mp4",
         "fps_start": 45,
         "fps_end": 1.2,
         "failure_mode": "thermal_meltdown",
     },
     {
-        "hook_text": "GTA 6 ЗАВИСЛА НА ЗАСТАВЦІ — Я ТЕЖ",
+        "hook_text": "GTA 6 ЗАВИСЛА НА ЗАСТАВЦІ - Я ТЕЖ",
         "spec_text": "2 ГБ відеопам'яті, застиглий погляд на екран, чекаємо кадр уже п'ять хвилин",
         "loop_tag": "freeze_stare.mp4",
         "fps_start": 50,
@@ -150,7 +150,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "failure_mode": "vram_artifact_hell",
     },
     {
-        "hook_text": "ПЕРЕМОГА НА 2 FPS — ЦЕ ЛЕГЕНДА",
+        "hook_text": "ПЕРЕМОГА НА 2 FPS - ЦЕ ЛЕГЕНДА",
         "spec_text": "Пройшов місію за три години, кожен кадр як картина, але я переміг",
         "loop_tag": "victory_2fps.mp4",
         "fps_start": 60,
@@ -158,7 +158,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
         "failure_mode": "powerpoint_slideshow",
     },
     {
-        "hook_text": "GTA 6 ЗАПУСТИЛАСЬ — Я СПІТНІВ",
+        "hook_text": "GTA 6 ЗАПУСТИЛАСЬ - Я СПІТНІВ",
         "spec_text": "Офісний ноут, 4 ГБ RAM, завантаження 40 хвилин, а я вже мокрий як миша",
         "loop_tag": "panic_sweat.mp4",
         "fps_start": 52,
@@ -167,7 +167,7 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
     },
     {
         "hook_text": "НОУТБУК ГОРИТЬ, АЛЕ GTA 6 ЙДЕ",
-        "spec_text": "Температура 105 градусів, вентилятор злетів, але головне — гра працює",
+        "spec_text": "Температура 105 градусів, вентилятор злетів, але головне - гра працює",
         "loop_tag": "laptop_fire.mp4",
         "fps_start": 47,
         "fps_end": 1.5,
@@ -183,11 +183,67 @@ OFFLINE_FALLBACK_SCENARIOS: tuple[dict[str, Any], ...] = (
     },
     {
         "hook_text": "СВЯТА ВОДА І GTA 6 НА СЛАБКОМУ ПК",
-        "spec_text": "Молитва перед запуском, свічка біля ноута, і диво — гра не впала",
+        "spec_text": "Молитва перед запуском, свічка біля ноута, і диво - гра не впала",
         "loop_tag": "praying_gamer.mp4",
         "fps_start": 58,
         "fps_end": 1.0,
         "failure_mode": "bsod_crash",
+    },
+    {
+        "hook_text": "GTA 6 ТАК ГРІЄ, ЩО ТРЕБА ХІМЗАХИСТ",
+        "spec_text": "Радіаційне тепло від GPU, охолодження в костюмі хімзахисту, FPS тане",
+        "loop_tag": "hazmat_cooling.mp4",
+        "fps_start": 50,
+        "fps_end": 0.7,
+        "failure_mode": "thermal_meltdown",
+    },
+    {
+        "hook_text": "КОРОТКЕ ЗАМИКАННЯ ПРЯМО ПІД ЧАС ГРИ",
+        "spec_text": "Паяння відеокарти на коліні, іскри з корпусу, але GTA 6 ще жива",
+        "loop_tag": "sparks_repair.mp4",
+        "fps_start": 48,
+        "fps_end": 0.5,
+        "failure_mode": "bsod_crash",
+    },
+    {
+        "hook_text": "ЕКРАН СВІТИТЬ ЯК ФЛЕШБЕНГ У GTA 6",
+        "spec_text": "HDR-блум на максимум, очі вигоряють, а FPS уже в мінусі",
+        "loop_tag": "blinding_laptop_glow.mp4",
+        "fps_start": 55,
+        "fps_end": 0.6,
+        "failure_mode": "vram_artifact_hell",
+    },
+    {
+        "hook_text": "ДИМ ДО СТЕЛІ - ПОЖЕЖНА СИГНАЛІЗАЦІЯ ВИЄ",
+        "spec_text": "Ноутбук задимівся на заставці GTA 6, сусіди викликали пожежників",
+        "loop_tag": "smoke_ceiling.mp4",
+        "fps_start": 52,
+        "fps_end": 0.9,
+        "failure_mode": "thermal_meltdown",
+    },
+    {
+        "hook_text": "НОУТБУК ЗЛІТАЄ ЯК РЕАКТИВНИЙ ЛІТАК",
+        "spec_text": "Кулер розкрутився до 9999 обертів, ноутбук відірвався від столу",
+        "loop_tag": "jet_engine_laptop.mp4",
+        "fps_start": 60,
+        "fps_end": 0.4,
+        "failure_mode": "jet_takeoff",
+    },
+    {
+        "hook_text": "GPU ПЛАВИТЬСЯ ЯК ЛАВА В GTA 6",
+        "spec_text": "Відеокарта стікає з материнки, але гра видає цілих 3 FPS",
+        "loop_tag": "gpu_lava_melt.mp4",
+        "fps_start": 46,
+        "fps_end": 0.5,
+        "failure_mode": "thermal_meltdown",
+    },
+    {
+        "hook_text": "СИСТЕМНИЙ БЛОК ПАЛАЄ, АЛЕ ГРА ЙДЕ",
+        "spec_text": "Вежа ПК у вогні, вогнегасник напоготові, а GTA 6 не здається",
+        "loop_tag": "burning_pc_tower.mp4",
+        "fps_start": 49,
+        "fps_end": 1.1,
+        "failure_mode": "thermal_meltdown",
     },
 )
 
@@ -816,10 +872,27 @@ def _build_few_shot_block() -> str:
     return block
 
 
+def _build_loop_guidance() -> str:
+    """Return a bullet list mapping every discovered loop to a visual hint.
+
+    The list is derived dynamically from :data:`config.LOOP_SEMANTIC_HINTS` so
+    newly added ``assets/loops/*.mp4`` files are automatically described to the
+    generator without editing the prompt by hand.
+    """
+    hints: dict[str, str] = config.LOOP_SEMANTIC_HINTS
+    discovered: tuple[str, ...] = config.discover_loop_filenames()
+    lines: list[str] = []
+    for tag in discovered:
+        hint: str = hints.get(tag, "відповідний візуальний контекст")
+        lines.append(f"   - {tag} — {hint}.")
+    return "\n".join(lines)
+
+
 def _build_messages(batch_size: int) -> list[dict[str, str]]:
     """Build the system and user prompts for scenario generation."""
     loop_tags: str = ", ".join(config.discover_loop_filenames())
     failure_modes: str = ", ".join(config.FAILURE_MODES)
+    loop_guidance: str = _build_loop_guidance()
 
     system_prompt: str = (
         "Ти — креативний сценарист сатиричних TikTok-відео. "
@@ -843,13 +916,9 @@ def _build_messages(batch_size: int) -> list[dict[str, str]]:
    - "fps_start": ціле число від 45 до 60.
    - "fps_end": дробове число від 0.1 до 2.5.
    - "failure_mode": строго один із: {failure_modes}.
-3. Семантично підбирай loop_tag під сценарій:
-   - panic_sweat.mp4 — паніка, піт, страх.
-   - freeze_stare.mp4 — зависання, застиглий погляд.
-   - laptop_fire.mp4 — ноутбук горить, перегрів.
-   - praying_gamer.mp4 — геймер молиться про FPS.
-   - face_melt.mp4 — обличчя плавиться від лагів.
-   - victory_2fps.mp4 — перемога на 2 FPS.
+3. Семантично підбирай loop_tag під сценарій (візуальний зміст кліпу має
+   відповідати темі жарту):
+{loop_guidance}
 4. Семантично підбирай failure_mode під панчлайн жарту:
    - "thermal_meltdown" — перегрів, плавлення GPU, охолодження пельменями/льодом/вогнегасником.
    - "bsod_crash" — крах Windows, синій екран смерті, зависання драйвера/системи.
@@ -1096,9 +1165,13 @@ def _sanitize_scenario(item: Any) -> dict[str, Any] | None:
         logger.warning("Rejected scenario with non-Ukrainian text.")
         return None
 
+    # Local import avoids a module-load-time coupling between planner and the
+    # heavier renderer (which pulls in FFmpeg/TTS helpers).
+    from .renderer import _sanitize_drawtext_glyphs
+
     return {
-        "hook_text": _truncate(hook, HOOK_MAX_CHARS),
-        "spec_text": _truncate(spec, SPEC_MAX_CHARS),
+        "hook_text": _sanitize_drawtext_glyphs(_truncate(hook, HOOK_MAX_CHARS)),
+        "spec_text": _sanitize_drawtext_glyphs(_truncate(spec, SPEC_MAX_CHARS)),
         "loop_tag": _validate_loop_tag(item.get("loop_tag")),
         "fps_start": _coerce_fps_start(item.get("fps_start")),
         "fps_end": _coerce_fps_end(item.get("fps_end")),

@@ -4,6 +4,7 @@ cd /d "%~dp0"
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
+set "ENABLE_OFFLINE_FALLBACK=true"
 
 echo.
 echo ============================================================
@@ -76,7 +77,6 @@ if errorlevel 1 (
 echo.
 
 REM --- 5. Run the pipeline in safe preview mode ------------------------------
-set "ENABLE_OFFLINE_FALLBACK=true"
 echo [5/7] Running the pipeline in preview mode (no TikTok upload)...
 "%VENV_PY%" -m src.main --dry-run
 if errorlevel 1 (

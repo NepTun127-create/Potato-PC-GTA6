@@ -65,6 +65,30 @@ class DiscoverLoopFilenamesTests(unittest.TestCase):
         self.assertEqual(result, config.DEFAULT_LOOP_FILENAMES)
 
 
+class LoopAssetIntegrityTests(unittest.TestCase):
+    """Real ``assets/loops/*.mp4`` files are normalized and discoverable."""
+
+    def test_discovers_all_real_mp4_files(self) -> None:
+        real = sorted(
+            p.name for p in config.LOOPS_DIR.glob("*.mp4")
+            if not p.name.startswith(".")
+        )
+        self.assertEqual(list(config.discover_loop_filenames()), real)
+        self.assertEqual(len(real), 13)
+
+    def test_no_double_mp4_extensions(self) -> None:
+        for name in config.discover_loop_filenames():
+            self.assertFalse(
+                name.endswith(".mp4.mp4"),
+                f"loop asset has a double extension: {name}",
+            )
+            self.assertEqual(name.count(".mp4"), 1, f"unexpected name: {name}")
+
+    def test_every_loop_has_semantic_hint(self) -> None:
+        for name in config.discover_loop_filenames():
+            self.assertIn(name, config.LOOP_SEMANTIC_HINTS, f"missing hint: {name}")
+
+
 class DemoWindowsBatTests(unittest.TestCase):
     """``demo_windows.bat`` is safe for any clean Windows ``cmd.exe``."""
 

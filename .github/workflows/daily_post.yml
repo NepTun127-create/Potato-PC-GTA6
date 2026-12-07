@@ -20,6 +20,11 @@ on:
 permissions:
   contents: write
 
+env:
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  PYTHONUTF8: "1"
+
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest

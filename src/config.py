@@ -126,6 +126,25 @@ DEFAULT_LOOP_FILENAMES: tuple[str, ...] = (
 # Backwards-compatible alias (kept so earlier stages/tests keep working).
 LOOP_FILENAMES: tuple[str, ...] = DEFAULT_LOOP_FILENAMES
 
+# Semantic visual-matching hints for every loop asset. Used by the generator
+# and critic prompts so the LLM picks a ``loop_tag`` whose visual content
+# matches the joke's subject. Keys are the canonical ``*.mp4`` filenames.
+LOOP_SEMANTIC_HINTS: dict[str, str] = {
+    "panic_sweat.mp4": "паніка, піт, страх",
+    "freeze_stare.mp4": "зависання, застиглий погляд",
+    "laptop_fire.mp4": "ноутбук горить, перегрів",
+    "praying_gamer.mp4": "геймер молиться про FPS",
+    "face_melt.mp4": "обличчя плавиться від лагів",
+    "victory_2fps.mp4": "перемога на 2 FPS",
+    "blinding_laptop_glow.mp4": "сліпуче HDR/bloom-світіння екрана, флешбенг",
+    "burning_pc_tower.mp4": "палаючий системний блок / вежа ПК",
+    "gpu_lava_melt.mp4": "GPU плавиться як лава",
+    "hazmat_cooling.mp4": "радіаційне/токсичне перегрівання, охолодження в хімзахисті",
+    "jet_engine_laptop.mp4": "турбінний зліт, реактивний двигун ноутбука",
+    "smoke_ceiling.mp4": "дим до стелі, пожежна сигналізація в квартирі",
+    "sparks_repair.mp4": "коротке замикання, паяння/іскри під час гри",
+}
+
 # --- Failure modes (AI-selected PC failure choreography) --------------------
 # Each scenario is assigned one of these visual/audio "failure modes" so the
 # renderer can choreograph a distinct degradation effect per joke, eliminating

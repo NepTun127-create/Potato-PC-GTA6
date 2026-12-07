@@ -124,6 +124,37 @@ _FAILURE_MODE_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+ # Keyword signals mapping each loop asset to the text that should trigger it,
+# used to flag semantic mismatches between the joke and its chosen ``loop_tag``.
+_LOOP_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "panic_sweat.mp4": ("панік", "піт", "спітн", "страх", "мокр"),
+    "freeze_stare.mp4": ("завис", "застиг", "погляд", "стоп-кадр", "чека"),
+    "laptop_fire.mp4": ("горить", "гриль", "перегрів", "полум", "вогн"),
+    "praying_gamer.mp4": ("мол", "свята вода", "свічк", "бог", "диво"),
+    "face_melt.mp4": ("обличч", "плавит", "стіка", "тане"),
+    "victory_2fps.mp4": ("перемог", "виграв", "легенд", "пройшов"),
+    "blinding_laptop_glow.mp4": ("сліп", "блум", "флешбенг", "світ", "hdr", "вигор"),
+    "burning_pc_tower.mp4": ("системн", "вежа", "блок", "пала", "корпус"),
+    "gpu_lava_melt.mp4": ("лава", "gpu", "відеокарт", "плавит", "стіка"),
+    "hazmat_cooling.mp4": ("хімзахист", "радіац", "токсич", "костюм", "небезпеч"),
+    "jet_engine_laptop.mp4": ("реактивн", "турбін", "зліта", "літак", "двигун"),
+    "smoke_ceiling.mp4": ("дим", "стел", "пожежн", "сигналізац", "задим"),
+    "sparks_repair.mp4": ("іскр", "замикан", "паян", "коротк", "ремонт"),
+}
+
+
+def _detect_loop_tag(text: str) -> str | None:
+    """Return the loop tag whose keywords best match ``text``, or ``None``."""
+    best_tag: str | None = None
+    best_hits: int = 0
+    for tag, keywords in _LOOP_TAG_KEYWORDS.items():
+        hits: int = sum(1 for kw in keywords if kw in text)
+        if hits > best_hits:
+            best_hits = hits
+            best_tag = tag
+    return best_tag if best_hits > 0 else None
+
+
 def _detect_failure_mode(text: str) -> str | None:
     """Return the failure mode whose keywords best match ``text``, or ``None``."""
     best_mode: str | None = None
@@ -276,6 +307,10 @@ def _build_critic_messages(scenarios: list[dict[str, Any]]) -> list[dict[str, st
         "жарт про перегрів не повинен мати режим bsod_crash, а жарт про синій "
         "екран — режим thermal_meltdown); якщо невідповідність — зазнач це у "
         "feedback. "
+        "Перевіряй також, чи loop_tag семантично відповідає тексту жарту "
+        "(наприклад, жарт про дим/пожежу не повинен мати loop_tag "
+        "freeze_stare.mp4, а жарт про турбіну — loop_tag praying_gamer.mp4); "
+        "якщо невідповідність — зазнач це у feedback. "
         "feedback — стисла конкретна українська критика: якщо сценарій "
         "провалився, поясни чому і яку конкретну абсурдну деталь заліза чи "
         "охолодження додати; якщо пройшов — коротка похвала."
@@ -484,6 +519,23 @@ def evaluate_scenarios_offline(
                 f" Невідповідність failure_mode: текст вказує на "
                 f"'{detected}', але задано '{failure_mode}'."
             )
+
+        # Loop-tag validity: flag a hallucinated/unknown loop file and a
+        # semantic mismatch between the joke text and the chosen reaction clip.
+        loop_tag: str = str(scenario.get("loop_tag", ""))
+        valid_loops: tuple[str, ...] = config.discover_loop_filenames()
+        if loop_tag not in valid_loops:
+            feedback += (
+                f" Невідомий loop_tag '{loop_tag}' — використовуй один із "
+                f"дозволених файлів: {', '.join(valid_loops)}."
+            )
+        else:
+            detected_loop: str | None = _detect_loop_tag(combined)
+            if detected_loop is not None and detected_loop != loop_tag:
+                feedback += (
+                    f" Невідповідність loop_tag: текст вказує на "
+                    f"'{detected_loop}', але задано '{loop_tag}'."
+                )
 
         verdict = CriticVerdict(
             index=i,

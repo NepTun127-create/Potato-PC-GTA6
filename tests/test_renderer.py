@@ -68,6 +68,48 @@ class TextWrappingTests(unittest.TestCase):
             self.assertEqual(path.name, "hook.txt")
 
 
+class GlyphSanitizationTests(unittest.TestCase):
+    """UTF-8 glyph sanitization prevents missing-glyph ``?`` boxes."""
+
+    def test_ukrainian_letters_write_cleanly_without_corruption(self) -> None:
+        text = "І Ї Є Ґ — український тест"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = renderer._write_textfile(text, Path(tmp), "uk.txt")
+            written = path.read_text(encoding="utf-8")
+        self.assertNotIn("?", written)
+        for letter in ("І", "Ї", "Є", "Ґ"):
+            self.assertIn(letter, written)
+
+    def test_sanitize_strips_non_bmp_emoji(self) -> None:
+        text = "GTA 6 🔥💀 на слабкому ноуті"
+        result = renderer._sanitize_drawtext_glyphs(text)
+        self.assertNotIn("🔥", result)
+        self.assertNotIn("💀", result)
+        self.assertIn("GTA 6", result)
+        self.assertIn("на слабкому ноуті", result)
+
+    def test_sanitize_replaces_typographic_symbols(self) -> None:
+        text = "Охолодження — пакет… «цитата» → тест"
+        result = renderer._sanitize_drawtext_glyphs(text)
+        self.assertEqual(result, 'Охолодження - пакет... "цитата" -> тест')
+
+    def test_sanitize_preserves_ukrainian_letters(self) -> None:
+        text = "І Ї Є Ґ А Я а я"
+        self.assertEqual(renderer._sanitize_drawtext_glyphs(text), text)
+
+    def test_sanitized_text_writes_cleanly(self) -> None:
+        text = "GTA 6 🔥 — «тест»"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = renderer._write_textfile(
+                renderer._sanitize_drawtext_glyphs(text), Path(tmp), "clean.txt"
+            )
+            written = path.read_text(encoding="utf-8")
+        self.assertNotIn("?", written)
+        self.assertNotIn("🔥", written)
+        self.assertNotIn("—", written)
+        self.assertNotIn("«", written)
+
+
 class FilterComplexTests(unittest.TestCase):
     """FFmpeg ``-filter_complex`` graph construction."""
 
@@ -177,6 +219,44 @@ class FailureModeFilterTests(unittest.TestCase):
         fc = self._build("thermal_meltdown")
         self.assertIn("gamma_r", fc)
         self.assertIn("overlay=enable='gt(t,4)'", fc)
+
+
+class LoopAssetCompatibilityTests(unittest.TestCase):
+    """Every discovered loop asset yields a valid filter graph + command."""
+
+    def _build_for_loop(self, loop_tag: str, failure_mode: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hook = tmp_dir / "hook.txt"
+            spec = tmp_dir / "spec.txt"
+            hook.write_text("hook", encoding="utf-8")
+            spec.write_text("spec", encoding="utf-8")
+            return renderer._build_filter_complex(
+                hook, spec, Path("/fonts/f.ttf"), 60, 0.4, True, failure_mode
+            )
+
+    def test_filter_complex_valid_for_every_loop(self) -> None:
+        for loop_tag in config.discover_loop_filenames():
+            for mode in config.FAILURE_MODES:
+                fc = self._build_for_loop(loop_tag, mode)
+                self.assertIn("1080:1920", fc, f"{loop_tag}/{mode}")
+                self.assertIn("[vout]", fc, f"{loop_tag}/{mode}")
+                self.assertIn("[aout]", fc, f"{loop_tag}/{mode}")
+
+    def test_ffmpeg_command_builds_for_every_loop(self) -> None:
+        for loop_tag in config.discover_loop_filenames():
+            loop_path = config.LOOPS_DIR / loop_tag
+            cmd = renderer._build_ffmpeg_command(
+                loop_path,
+                Path("/audio/fan.mp3"),
+                Path("/audio/beep.mp3"),
+                "FILTER",
+                Path("/out/v.mp4"),
+                has_audio=True,
+            )
+            self.assertEqual(cmd[cmd.index("-i") + 1], str(loop_path))
+            self.assertIn("-filter_complex", cmd)
+            self.assertIn("[vout]", cmd[cmd.index("-map") + 1])
 
 
 class SelectErrorSfxModeTests(unittest.TestCase):

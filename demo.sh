@@ -4,6 +4,10 @@
 # path of the rendered video.
 set -euo pipefail
 
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+export ENABLE_OFFLINE_FALLBACK=true
+
 echo
 echo "============================================================"
 echo "  Potato PC Benchmark - One-Click Demo (Linux/macOS)"
