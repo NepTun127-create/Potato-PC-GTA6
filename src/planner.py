@@ -308,6 +308,7 @@ def ensure_content_plan(
         return _insert_offline_fallback(batch_size)
 
     scenarios = _apply_critic_quality_gate(scenarios, generator_model, api_key)
+    scenarios = _diversify_loop_tags(scenarios)
 
     inserted: int = database.insert_scenarios(scenarios)
     logger.info("Inserted %d new scenario(s) into content_plan.", inserted)
@@ -467,6 +468,7 @@ def _insert_offline_fallback(batch_size: int) -> int:
         scenario["revision_count"] = 0
         scenario["generator_model"] = "offline-fallback"
 
+    scenarios = _diversify_loop_tags(scenarios)
     inserted: int = database.insert_scenarios(scenarios)
     logger.info("Inserted %d offline fallback scenario(s).", inserted)
     return inserted
@@ -1193,6 +1195,40 @@ def _sanitize_scenarios(raw: list[Any]) -> list[dict[str, Any]]:
     if not scenarios:
         raise PlannerValidationError("No valid scenarios remained after validation.")
     return scenarios
+
+
+def _diversify_loop_tags(
+    scenarios: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reorder scenarios so adjacent items avoid repeating the same loop tag.
+
+    Groups scenarios by ``loop_tag`` and interleaves them round-robin so the
+    queue (read newest-first via ``ORDER BY id DESC``) presents a varied
+    sequence of video loops. Every scenario and its semantic ``loop_tag``
+    assignment is preserved; only the insertion order changes.
+    """
+    if len(scenarios) < 2:
+        return scenarios
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for scenario in scenarios:
+        buckets.setdefault(str(scenario["loop_tag"]), []).append(scenario)
+
+    # Interleave the largest groups first to maximize separation.
+    ordered_buckets: list[list[dict[str, Any]]] = sorted(
+        buckets.values(), key=len, reverse=True
+    )
+
+    result: list[dict[str, Any]] = []
+    while ordered_buckets:
+        remaining: list[list[dict[str, Any]]] = []
+        for bucket in ordered_buckets:
+            if bucket:
+                result.append(bucket.pop(0))
+                if bucket:
+                    remaining.append(bucket)
+        ordered_buckets = remaining
+    return result
 
 
 # ---------------------------------------------------------------------------

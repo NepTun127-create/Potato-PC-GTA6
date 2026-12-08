@@ -56,6 +56,9 @@ AUDIO_DIR: Path = ASSETS_DIR / "audio"
 FONTS_DIR: Path = ASSETS_DIR / "fonts"
 OUTPUT_DIR: Path = PROJECT_ROOT / "output"
 DATABASE_PATH: Path = PROJECT_ROOT / "database.db"
+# Local demo-rotation state (ignored by Git) so repeated dry-run/demo runs
+# pick a fresh scenario, loop, and failure mode each time.
+DEMO_HISTORY_PATH: Path = OUTPUT_DIR / ".demo_history.json"
 
 # --- API configuration ------------------------------------------------------
 OPENROUTER_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"

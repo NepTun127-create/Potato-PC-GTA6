@@ -19,6 +19,7 @@ def _scenario(**overrides: object) -> dict:
         "loop_tag": "panic_sweat.mp4",
         "fps_start": 60,
         "fps_end": 0.4,
+        "failure_mode": "thermal_meltdown",
     }
     base.update(overrides)
     return base
@@ -108,6 +109,42 @@ class GlyphSanitizationTests(unittest.TestCase):
         self.assertNotIn("🔥", written)
         self.assertNotIn("—", written)
         self.assertNotIn("«", written)
+
+    def test_write_textfile_never_emits_cr_bytes(self) -> None:
+        # Multi-paragraph Ukrainian text with CRLF, Unicode line separators,
+        # non-breaking spaces, and emojis must write as pure LF with no `?`.
+        text = (
+            "Перший абзац\r\n"
+            "Другий абзац\u2028"
+            "Третій\u00a0абзац 🔥\u2029"
+            "Четвертий абзац"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = renderer._write_textfile(
+                renderer._sanitize_drawtext_glyphs(text), Path(tmp), "multi.txt"
+            )
+            raw = path.read_bytes()
+        self.assertIn(b"\n", raw)
+        self.assertNotIn(b"\r", raw)
+        self.assertNotIn(b"?", raw)
+        self.assertNotIn(b"\xc2\xa0", raw)  # no non-breaking space
+        self.assertNotIn(b"\xf0\x9f\x94\xa5", raw)  # no fire emoji
+
+    def test_sanitize_normalizes_line_separators(self) -> None:
+        text = "a\r\nb\rc\u2028d\u2029e\u0085f\x0bg\x0ch"
+        result = renderer._sanitize_drawtext_glyphs(text)
+        self.assertNotIn("\r", result)
+        self.assertNotIn("\u2028", result)
+        self.assertNotIn("\u2029", result)
+        self.assertNotIn("\u0085", result)
+        self.assertNotIn("\x0b", result)
+        self.assertNotIn("\x0c", result)
+        self.assertEqual(result.count("\n"), 7)
+
+    def test_sanitize_collapses_blank_lines_and_trims(self) -> None:
+        text = "  перший\n\n\n\nдругий  "
+        result = renderer._sanitize_drawtext_glyphs(text)
+        self.assertEqual(result, "перший\n\nдругий")
 
 
 class FilterComplexTests(unittest.TestCase):
@@ -362,11 +399,13 @@ class RenderNextPlannedTests(unittest.TestCase):
 
     def test_preview_does_not_update_status(self) -> None:
         row = _scenario()
-        with patch("src.renderer.database.get_next_planned_item", return_value=row), \
+        with patch("src.renderer.demo_state.select_next_demo_item", return_value=(row, [])), \
              patch("src.renderer.render_scenario", return_value=Path("/out/v.mp4")), \
+             patch("src.renderer.demo_state.record_rotation") as record, \
              patch("src.renderer.database.update_item_status") as update:
             renderer.render_next_planned(preview=True)
         update.assert_not_called()
+        record.assert_called_once()
 
     def test_empty_queue_returns_none(self) -> None:
         with patch("src.renderer.database.get_next_planned_item", return_value=None), \

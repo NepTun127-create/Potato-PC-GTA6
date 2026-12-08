@@ -17,6 +17,7 @@ venv/
 
 # --- Output artifacts ---
 output/*.mp4
+output/.demo_history.json
 
 # --- Cached TTS speech (keep the .gitkeep) ---
 assets/tts/*.mp3

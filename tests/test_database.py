@@ -186,6 +186,73 @@ class InsertScenariosTests(unittest.TestCase):
             self.assertEqual(row["failure_mode"], "thermal_meltdown")
 
 
+class GetNextPlannedItemTests(unittest.TestCase):
+    """Newest-first selection and demo rotation (exclude_ids/exclude_loops)."""
+
+    def _init_db(self, path: Path) -> None:
+        database.init_db(path)
+        database.insert_scenarios(
+            [
+                {
+                    "hook_text": "hook-a",
+                    "spec_text": "spec-a",
+                    "loop_tag": "panic_sweat.mp4",
+                    "failure_mode": "thermal_meltdown",
+                },
+                {
+                    "hook_text": "hook-b",
+                    "spec_text": "spec-b",
+                    "loop_tag": "laptop_fire.mp4",
+                    "failure_mode": "jet_takeoff",
+                },
+                {
+                    "hook_text": "hook-c",
+                    "spec_text": "spec-c",
+                    "loop_tag": "freeze_stare.mp4",
+                    "failure_mode": "bsod_crash",
+                },
+            ],
+            db_path=path,
+        )
+
+    def test_returns_newest_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            self._init_db(db_path)
+            row = database.get_next_planned_item(db_path=db_path)
+            self.assertEqual(row["hook_text"], "hook-c")  # id DESC
+
+    def test_exclude_ids_skips_seen_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            self._init_db(db_path)
+            row = database.get_next_planned_item(
+                db_path=db_path, exclude_ids=[3]
+            )
+            self.assertEqual(row["hook_text"], "hook-b")
+
+    def test_exclude_loops_skips_loop_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            self._init_db(db_path)
+            row = database.get_next_planned_item(
+                db_path=db_path, exclude_loops=["freeze_stare.mp4"]
+            )
+            self.assertEqual(row["hook_text"], "hook-b")
+
+    def test_falls_back_when_all_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            self._init_db(db_path)
+            row = database.get_next_planned_item(
+                db_path=db_path,
+                exclude_ids=[1, 2, 3],
+                exclude_loops=["panic_sweat.mp4", "laptop_fire.mp4", "freeze_stare.mp4"],
+            )
+            self.assertIsNotNone(row)
+            self.assertEqual(row["hook_text"], "hook-c")  # newest fallback
+
+
 class AnalyticsRepositoryTests(unittest.TestCase):
     """Closed-loop analytics repository functions."""
 

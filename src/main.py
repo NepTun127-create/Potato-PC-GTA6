@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import analytics, config, database, planner, publisher, renderer
+from . import analytics, config, database, demo_state, planner, publisher, renderer
 from .exceptions import PublisherError, RendererError
 
 logger = logging.getLogger(__name__)
@@ -68,8 +68,13 @@ def run_pipeline(
     if database.count_planned_items() < 2:
         planner.ensure_content_plan()
 
-    # 2. Fetch the oldest planned scenario.
-    item = database.get_next_planned_item()
+    # 2. Fetch the next planned scenario. In dry-run mode, apply demo rotation
+    #    so consecutive runs pick a fresh scenario, loop, and failure mode.
+    seen_ids: list[int] = []
+    if dry_run:
+        item, seen_ids = demo_state.select_next_demo_item()
+    else:
+        item = database.get_next_planned_item()
     if item is None:
         logger.info("No planned items in the queue.")
         return {"status": "empty"}
@@ -96,8 +101,14 @@ def run_pipeline(
         database.update_item_status(item_id, "failed")
         raise
 
-    # 4. Dry-run: skip upload, keep status and file.
+    # 4. Dry-run: skip upload, keep status and file, and record rotation state.
     if dry_run:
+        demo_state.record_rotation(
+            item_id,
+            str(scenario.get("loop_tag", "")),
+            str(scenario.get("failure_mode", config.DEFAULT_FAILURE_MODE)),
+            seen_ids,
+        )
         logger.info("Dry-run mode: skipping upload for item %d.", item_id)
         return {
             "status": "dry_run",

@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 from .config import DATABASE_PATH, DEFAULT_FAILURE_MODE
 
@@ -165,12 +165,53 @@ def get_existing_hook_texts(db_path: Path = DATABASE_PATH) -> set[str]:
     return {str(row["hook_text"]) for row in rows}
 
 
-def get_next_planned_item(db_path: Path = DATABASE_PATH) -> sqlite3.Row | None:
-    """Fetch the oldest row with status ``'planned'``, or ``None`` if none exist."""
+def get_next_planned_item(
+    db_path: Path = DATABASE_PATH,
+    exclude_ids: Sequence[int] | None = None,
+    exclude_loops: Sequence[str] | None = None,
+) -> sqlite3.Row | None:
+    """Fetch the newest ``'planned'`` row, or ``None`` if none exist.
+
+    Rows are ordered by ``id DESC`` so consecutive demo/dry-run executions
+    start from the most recently generated (Critic-scored) scenarios rather
+    than repeating the oldest item.
+
+    Args:
+        exclude_ids: When provided, prefer rows whose ``id`` is not in this
+            sequence (used to rotate across scenarios on repeated runs).
+        exclude_loops: When provided, prefer rows whose ``loop_tag`` is not in
+            this sequence (used to avoid repeating the same video loop).
+
+    If every ``'planned'`` row is excluded, the function falls back cleanly to
+    the newest ``'planned'`` row so the pipeline never stalls.
+    """
+    exclude_ids = tuple(exclude_ids or ())
+    exclude_loops = tuple(exclude_loops or ())
+
     with get_connection(db_path) as connection:
+        if exclude_ids or exclude_loops:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if exclude_ids:
+                clauses.append(f"id NOT IN ({', '.join('?' * len(exclude_ids))})")
+                params.extend(exclude_ids)
+            if exclude_loops:
+                clauses.append(
+                    f"loop_tag NOT IN ({', '.join('?' * len(exclude_loops))})"
+                )
+                params.extend(exclude_loops)
+            where: str = " AND ".join(clauses)
+            row = connection.execute(
+                f"SELECT * FROM content_plan WHERE status = 'planned' "
+                f"AND {where} ORDER BY id DESC LIMIT 1",
+                params,
+            ).fetchone()
+            if row is not None:
+                return row
+
         return connection.execute(
             "SELECT * FROM content_plan WHERE status = 'planned' "
-            "ORDER BY id ASC LIMIT 1"
+            "ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
 

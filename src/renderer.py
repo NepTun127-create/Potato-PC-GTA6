@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 import random
+import re
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import textwrap
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import config, database, tts
+from . import config, database, demo_state, tts
 from .exceptions import RendererDependencyError, RendererError
 
 logger = logging.getLogger(__name__)
@@ -96,27 +97,57 @@ _TYPOGRAPHIC_REPLACEMENTS: dict[str, str] = {
 def _sanitize_drawtext_glyphs(text: str) -> str:
     """Normalize ``text`` so every glyph renders cleanly in ``drawtext``.
 
-    Strips non-BMP characters (emoji and astral-plane symbols) that the
-    bundled font cannot render, and replaces typographic punctuation with
-    ASCII equivalents. This prevents missing-glyph ``?`` boxes on published
-    videos while preserving all Ukrainian Cyrillic letters.
+    ``libfreetype`` renders ``\\r`` (CRLF) and Unicode line/paragraph
+    separators as a ``?`` glyph, and the bundled font lacks emoji and
+    typographic punctuation. This helper:
+
+    * normalizes every line break to a pure LF (``\\n``);
+    * replaces non-breaking spaces and tabs with a standard space;
+    * strips control characters, C1 controls, and non-BMP (emoji) characters;
+    * maps typographic punctuation to ASCII equivalents;
+    * collapses redundant blank lines and trims surrounding whitespace.
+
+    The result preserves all Ukrainian Cyrillic letters while guaranteeing no
+    missing-glyph ``?`` boxes appear on published videos.
     """
+    # 1. Normalize all line/paragraph separators to a single LF.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for separator in ("\u2028", "\u2029", "\u0085", "\x0b", "\x0c"):
+        text = text.replace(separator, "\n")
+
+    # 2. Replace non-breaking spaces and tabs with a standard ASCII space.
+    text = text.replace("\u00a0", " ").replace("\t", " ")
+
+    # 3. Drop control/C1/non-BMP characters and map typographic punctuation.
     cleaned: list[str] = []
     for ch in text:
-        if ord(ch) > 0xFFFF:
+        code: int = ord(ch)
+        if code > 0xFFFF:
+            continue
+        if code == 0x7F or 0x80 <= code <= 0x9F:
+            continue
+        if code < 32 and ch != "\n":
             continue
         cleaned.append(_TYPOGRAPHIC_REPLACEMENTS.get(ch, ch))
-    return "".join(cleaned)
+    text = "".join(cleaned)
+
+    # 4. Collapse 3+ consecutive newlines to a single blank line and trim.
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def _write_textfile(text: str, directory: Path, name: str) -> Path:
     """Write ``text`` as UTF-8 into ``directory`` and return the file path.
 
-    Using ``textfile=`` avoids FFmpeg escaping issues with colons, quotes,
-    ``%``, and Cyrillic characters.
+    Opens the file with ``newline="\\n"`` so no ``\\r`` (``0x0D``) bytes are
+    ever written — even on Windows, where :meth:`Path.write_text` would
+    otherwise translate ``\\n`` to ``\\r\\n`` and ``libfreetype`` would render
+    the stray ``\\r`` as a ``?`` glyph. Using ``textfile=`` also avoids FFmpeg
+    escaping issues with colons, quotes, ``%``, and Cyrillic characters.
     """
     path = directory / name
-    path.write_text(text, encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
     return path
 
 
@@ -653,12 +684,28 @@ def _render_row(row: sqlite3.Row, preview: bool) -> Path:
 
 
 def render_next_planned(preview: bool = False) -> Path | None:
-    """Render the oldest ``'planned'`` row, or ``None`` if the queue is empty."""
-    row = database.get_next_planned_item()
+    """Render the next ``'planned'`` row, or ``None`` if the queue is empty.
+
+    In ``preview`` mode, demo rotation is applied so consecutive ``--preview``
+    runs pick a fresh scenario, loop, and failure mode.
+    """
+    seen_ids: list[int] = []
+    if preview:
+        row, seen_ids = demo_state.select_next_demo_item()
+    else:
+        row = database.get_next_planned_item()
     if row is None:
         logger.info("No planned items in the queue.")
         return None
-    return _render_row(row, preview)
+    result = _render_row(row, preview)
+    if preview:
+        demo_state.record_rotation(
+            int(row["id"]),
+            str(row["loop_tag"]),
+            str(row["failure_mode"]),
+            seen_ids,
+        )
+    return result
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
